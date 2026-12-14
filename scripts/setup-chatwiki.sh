@@ -47,8 +47,12 @@ echo "启动服务..."
 
 # Fix bridge ICC after the compose network exists (no host-wide sysctl change).
 ensure_compose_icc
-# Core may have crash-looped before ICC was fixed; bounce it once.
-"${DOCKER[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null 2>&1 || true
+# Wait until supervisord is up, then bounce core (may have crash-looped before ICC).
+if wait_for_core_supervisor; then
+  restart_core_chatwiki || true
+else
+  echo "警告: supervisorctl 暂不可用，跳过首次核心重启。" >&2
+fi
 # Reload consumers if this run (or a prior interrupted run) restored endpoints.
 reload_chatwiki_after_endpoint_restore "${CHATWIKI_DIR}"
 

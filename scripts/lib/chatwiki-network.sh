@@ -140,8 +140,11 @@ restore_compose_service_endpoints() {
       esac
     done <"$cfg"
     if [[ "$changed" -eq 1 ]]; then
-      chmod --reference="$cfg" "$tmp" 2>/dev/null || chmod "$(stat -c '%a' "$cfg")" "$tmp"
-      mv -f "$tmp" "$cfg"
+      # Overwrite in place so bind-mounted paths keep the same inode.
+      # Content is fully prepared in $tmp first; the live file is only
+      # truncated for the brief cat of these small INI configs.
+      cat "$tmp" >"$cfg"
+      rm -f "$tmp"
       RESTORE_ENDPOINTS_CHANGED=1
       echo "已清除 host-gateway 残留配置: $cfg"
     else
@@ -152,6 +155,30 @@ restore_compose_service_endpoints() {
   if [[ "$RESTORE_ENDPOINTS_CHANGED" -eq 1 ]]; then
     : >"$marker"
   fi
+}
+
+wait_for_core_supervisor() {
+  local docker_bin=("${DOCKER[@]:-docker}")
+  local attempt
+  for attempt in $(seq 1 30); do
+    if "${docker_bin[@]}" exec chatwiki_go_core_service supervisorctl status >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+restart_core_chatwiki() {
+  local docker_bin=("${DOCKER[@]:-docker}")
+  local attempt
+  for attempt in $(seq 1 5); do
+    if "${docker_bin[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
 }
 
 reload_chatwiki_after_endpoint_restore() {
@@ -169,7 +196,12 @@ reload_chatwiki_after_endpoint_restore() {
   [[ "$need_reload" -eq 1 ]] || return 0
 
   echo "配置已恢复，正在重启相关服务以加载新地址..."
-  if ! "${docker_bin[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null; then
+  if ! wait_for_core_supervisor; then
+    echo "错误: supervisorctl 在超时内不可用，无法确认核心已加载新配置。" >&2
+    [[ -n "$marker" ]] && : >"$marker"
+    return 1
+  fi
+  if ! restart_core_chatwiki; then
     echo "错误: 无法重启 chatwiki 核心进程。" >&2
     rc=1
   fi

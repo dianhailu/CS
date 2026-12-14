@@ -30,6 +30,23 @@ bash scripts/stop-chatwiki.sh
 - 生产使用请修改 `vendor/chatwiki/docker/.env` 中的 Redis/Postgres 密码，并尽快改掉默认管理员密码。
 - 公司/团队商用需遵守 [ChatWiki Open Source License](https://github.com/zhimaAi/chatwiki/blob/main/LICENSE)，必要时联系官方获取商业授权。
 
+## 登录报「网络错误」
+
+前端把 `/manage/login` 的 **502** 显示成「网络错误」。常见原因是 Docker 桥接网络被 `bridge-nf-call-iptables` 拦住，导致核心服务连不上 Redis（日志里会出现 `Redis Ping Error`）。
+
+`scripts/setup-chatwiki.sh` 会自动执行：
+
+```bash
+sudo sysctl -w net.bridge.bridge-nf-call-iptables=0
+sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=0
+```
+
+若仍失败，重启核心服务后再试登录：
+
+```bash
+docker exec chatwiki_go_core_service supervisorctl restart chatwiki
+```
+
 ## 参考
 
 - 上游项目：https://github.com/zhimaAi/chatwiki

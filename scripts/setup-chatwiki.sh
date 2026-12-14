@@ -15,6 +15,7 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 require_docker
+fix_docker_bridge_forwarding
 
 mkdir -p "${ROOT_DIR}/vendor"
 if [[ ! -d "${CHATWIKI_DIR}/.git" ]]; then

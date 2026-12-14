@@ -1,63 +1,74 @@
 #!/usr/bin/env bash
-# Prefer host-published Redis/Postgres ports over Docker bridge DNS when
-# bridge ICC is unreliable. Avoids host-wide bridge-nf-call-iptables=0.
+# Restore ChatWiki compose ICC without host-wide bridge-nf-call-iptables=0.
+# On some VMs Docker's nftables path blocks bridge traffic; a scoped
+# iptables-legacy DOCKER-USER ACCEPT for the compose bridge fixes it.
 
-apply_chatwiki_host_gateway_config() {
-  local chatwiki_dir="$1"
-  local redis_port=16379
-  local postgres_port=15432
-  local cfg line
+probe_compose_icc() {
+  local ok=1
+  if ! command -v docker >/dev/null 2>&1 && [[ "${DOCKER[*]-}" == "" ]]; then
+    return 1
+  fi
+  local docker_bin=("${DOCKER[@]:-docker}")
+  if ! "${docker_bin[@]}" exec chatwiki_go_core_service true >/dev/null 2>&1; then
+    return 1
+  fi
+  if "${docker_bin[@]}" exec chatwiki_go_core_service bash -c \
+    'exec 3<>/dev/tcp/chatwiki_redis_service/6379' >/dev/null 2>&1; then
+    ok=0
+  fi
+  return "$ok"
+}
 
-  if [[ -f "${chatwiki_dir}/docker/.env" ]]; then
-    line="$(grep -E '^REDIS_PORT=' "${chatwiki_dir}/docker/.env" || true)"
-    [[ -n "$line" ]] && redis_port="${line#REDIS_PORT=}"
-    line="$(grep -E '^POSTGRES_PORT=' "${chatwiki_dir}/docker/.env" || true)"
-    [[ -n "$line" ]] && postgres_port="${line#POSTGRES_PORT=}"
+chatwiki_bridge_ifname() {
+  local docker_bin=("${DOCKER[@]:-docker}")
+  local net_id
+  net_id="$("${docker_bin[@]}" network inspect docker_chatwiki_network -f '{{.Id}}' 2>/dev/null || true)"
+  if [[ -z "$net_id" ]]; then
+    return 1
+  fi
+  printf 'br-%s\n' "${net_id:0:12}"
+}
+
+ensure_compose_icc() {
+  local docker_bin=("${DOCKER[@]:-docker}")
+  local bridge ipt
+  bridge="$(chatwiki_bridge_ifname || true)"
+  if [[ -z "$bridge" ]]; then
+    echo "警告: 未找到 docker_chatwiki_network，跳过 ICC 修复。" >&2
+    return 0
   fi
 
-  shopt -s nullglob
-  for cfg in \
-    "${chatwiki_dir}/configs/chatwiki/config_pro.ini" \
-    "${chatwiki_dir}/configs/message_service/config_pro.ini" \
-    "${chatwiki_dir}/configs/plugin/config_pro.ini"; do
-    [[ -f "$cfg" ]] || continue
-    python3 - "$cfg" "$redis_port" "$postgres_port" <<'PY'
-import sys
-from pathlib import Path
+  if probe_compose_icc; then
+    return 0
+  fi
 
-path = Path(sys.argv[1])
-redis_port, postgres_port = sys.argv[2], sys.argv[3]
-lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-out = []
-section = None
-for line in lines:
-    stripped = line.strip()
-    if stripped.startswith("[") and stripped.endswith("]"):
-        section = stripped[1:-1].strip().lower()
-        out.append(line)
-        continue
-    if section in ("redis", "postgres") and stripped.startswith("host"):
-        out.append("host = host.docker.internal\n")
-        continue
-    if section == "redis" and stripped.startswith("port"):
-        out.append(f"port = {redis_port}\n")
-        continue
-    if section == "postgres" and stripped.startswith("port"):
-        out.append(f"port = {postgres_port}\n")
-        continue
-    out.append(line)
-path.write_text("".join(out), encoding="utf-8")
-print(f"patched {path}")
-PY
+  echo "检测到 Docker 桥接 ICC 异常，尝试添加作用域 DOCKER-USER 规则: $bridge"
+  for ipt in iptables-legacy iptables; do
+    if ! command -v "$ipt" >/dev/null 2>&1; then
+      continue
+    fi
+    if sudo -n "$ipt" -C DOCKER-USER -i "$bridge" -o "$bridge" -j ACCEPT >/dev/null 2>&1 \
+      || sudo "$ipt" -C DOCKER-USER -i "$bridge" -o "$bridge" -j ACCEPT >/dev/null 2>&1; then
+      :
+    else
+      sudo -n "$ipt" -I DOCKER-USER -i "$bridge" -o "$bridge" -j ACCEPT >/dev/null 2>&1 \
+        || sudo "$ipt" -I DOCKER-USER -i "$bridge" -o "$bridge" -j ACCEPT >/dev/null 2>&1 \
+        || true
+    fi
   done
+
+  if probe_compose_icc; then
+    echo "ICC 已恢复（仅限 ChatWiki compose 网桥 $bridge）。"
+    return 0
+  fi
+
+  echo "警告: 无法自动修复容器互通。登录以外的文档处理/插件等仍可能失败。" >&2
+  echo "可手动执行: sudo iptables-legacy -I DOCKER-USER -i $bridge -o $bridge -j ACCEPT" >&2
+  return 0
 }
 
 compose_files_args() {
   local chatwiki_dir="$1"
-  local root_dir="$2"
-  local override="${root_dir}/deploy/chatwiki/compose.host-gateway.yml"
+  # Keep a single compose file; ICC is fixed via DOCKER-USER, not host-gateway.
   COMPOSE_FILE_ARGS=(-f "${chatwiki_dir}/docker/docker-compose.yml")
-  if [[ -f "$override" ]]; then
-    COMPOSE_FILE_ARGS+=(-f "$override")
-  fi
 }

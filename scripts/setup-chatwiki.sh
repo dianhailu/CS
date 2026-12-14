@@ -26,9 +26,6 @@ else
   echo "已存在 ChatWiki 仓库，跳过克隆"
 fi
 
-# Prefer host-published Redis/Postgres ports (no host-wide firewall/sysctl change).
-apply_chatwiki_host_gateway_config "${CHATWIKI_DIR}"
-
 # code_run 容器以 uid 10001 运行，需可写日志目录；失败则中止，避免误报“已启动”
 mkdir -p "${CHATWIKI_DIR}/internal/app/code_run/logs"
 if ! sudo chown -R 10001:10001 "${CHATWIKI_DIR}/internal/app/code_run/logs" 2>/dev/null \
@@ -38,12 +35,17 @@ if ! sudo chown -R 10001:10001 "${CHATWIKI_DIR}/internal/app/code_run/logs" 2>/d
   exit 1
 fi
 
-compose_files_args "${CHATWIKI_DIR}" "${ROOT_DIR}"
+compose_files_args "${CHATWIKI_DIR}"
 cd "${CHATWIKI_DIR}/docker"
 echo "拉取镜像..."
 "${DOCKER[@]}" compose "${COMPOSE_FILE_ARGS[@]}" pull
 echo "启动服务..."
 "${DOCKER[@]}" compose "${COMPOSE_FILE_ARGS[@]}" up -d
+
+# Fix bridge ICC after the compose network exists (no host-wide sysctl change).
+ensure_compose_icc
+# Core may have crash-looped before ICC was fixed; bounce it once.
+"${DOCKER[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null 2>&1 || true
 
 echo
 echo "ChatWiki 已启动。"

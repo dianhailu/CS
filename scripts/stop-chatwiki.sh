@@ -15,7 +15,7 @@ if [[ ! -f "${CHATWIKI_DIR}/docker/docker-compose.yml" ]]; then
 fi
 
 require_docker
-compose_files_args "${CHATWIKI_DIR}" "${ROOT_DIR}"
+compose_files_args "${CHATWIKI_DIR}"
 
 cd "${CHATWIKI_DIR}/docker"
 "${DOCKER[@]}" compose "${COMPOSE_FILE_ARGS[@]}" down

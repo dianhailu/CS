@@ -26,6 +26,9 @@ else
   echo "已存在 ChatWiki 仓库，跳过克隆"
 fi
 
+# Clear stale host.docker.internal patches from older setup versions.
+restore_compose_service_endpoints "${CHATWIKI_DIR}"
+
 # code_run 容器以 uid 10001 运行，需可写日志目录；失败则中止，避免误报“已启动”
 mkdir -p "${CHATWIKI_DIR}/internal/app/code_run/logs"
 if ! sudo chown -R 10001:10001 "${CHATWIKI_DIR}/internal/app/code_run/logs" 2>/dev/null \

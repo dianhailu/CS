@@ -67,6 +67,65 @@ ensure_compose_icc() {
   return 0
 }
 
+# Undo older host-gateway patches so re-runs use compose DNS again.
+restore_compose_service_endpoints() {
+  local chatwiki_dir="$1"
+  local cfg section= line= changed=0
+  local tmp
+
+  shopt -s nullglob
+  for cfg in \
+    "${chatwiki_dir}/configs/chatwiki/config_pro.ini" \
+    "${chatwiki_dir}/configs/message_service/config_pro.ini" \
+    "${chatwiki_dir}/configs/plugin/config_pro.ini"; do
+    [[ -f "$cfg" ]] || continue
+    tmp="$(mktemp)"
+    section=""
+    changed=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      case "$line" in
+        \[*\])
+          section="${line#"["}"
+          section="${section%"]"}"
+          section="$(printf '%s' "$section" | tr '[:upper:]' '[:lower:]')"
+          printf '%s\n' "$line" >>"$tmp"
+          ;;
+        host\ =*|host=*)
+          if [[ "$section" == "redis" ]]; then
+            printf 'host = chatwiki_redis_service\n' >>"$tmp"
+            changed=1
+          elif [[ "$section" == "postgres" ]]; then
+            printf 'host = chatwiki_postgres_service\n' >>"$tmp"
+            changed=1
+          else
+            printf '%s\n' "$line" >>"$tmp"
+          fi
+          ;;
+        port\ =*|port=*)
+          if [[ "$section" == "redis" ]]; then
+            printf 'port = 6379\n' >>"$tmp"
+            changed=1
+          elif [[ "$section" == "postgres" ]]; then
+            printf 'port = 5432\n' >>"$tmp"
+            changed=1
+          else
+            printf '%s\n' "$line" >>"$tmp"
+          fi
+          ;;
+        *)
+          printf '%s\n' "$line" >>"$tmp"
+          ;;
+      esac
+    done <"$cfg"
+    if [[ "$changed" -eq 1 ]]; then
+      mv "$tmp" "$cfg"
+      echo "已恢复 compose 服务地址: $cfg"
+    else
+      rm -f "$tmp"
+    fi
+  done
+}
+
 compose_files_args() {
   local chatwiki_dir="$1"
   # Keep a single compose file; ICC is fixed via DOCKER-USER, not host-gateway.

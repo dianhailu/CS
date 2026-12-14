@@ -1,0 +1,8 @@
+# ChatWiki 源码与运行数据（通过 scripts/setup-chatwiki.sh 拉取）
+vendor/chatwiki/
+volumes/
+
+# 本地环境
+.env.local
+*.log
+.DS_Store

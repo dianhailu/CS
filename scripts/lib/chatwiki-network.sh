@@ -160,8 +160,11 @@ restore_compose_service_endpoints() {
 wait_for_core_supervisor() {
   local docker_bin=("${DOCKER[@]:-docker}")
   local attempt
+  # Use `pid` (supervisord itself), not `status`: Supervisor 4 returns
+  # non-zero from status when any program is STOPPED/EXITED/FATAL, which
+  # would skip the recovery restart we need for a crashed chatwiki.
   for attempt in $(seq 1 30); do
-    if "${docker_bin[@]}" exec chatwiki_go_core_service supervisorctl status >/dev/null 2>&1; then
+    if "${docker_bin[@]}" exec chatwiki_go_core_service supervisorctl pid >/dev/null 2>&1; then
       return 0
     fi
     sleep 2

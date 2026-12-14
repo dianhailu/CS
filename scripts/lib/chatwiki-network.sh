@@ -67,11 +67,23 @@ ensure_compose_icc() {
   return 0
 }
 
-# Undo older host-gateway patches so re-runs use compose DNS again.
+# Only undo older host-gateway patches (host.docker.internal / published ports).
+# Do not rewrite intentional external Redis/Postgres endpoints.
+# Sets RESTORE_ENDPOINTS_CHANGED=1 when any file was updated.
 restore_compose_service_endpoints() {
   local chatwiki_dir="$1"
   local cfg section= line= changed=0
-  local tmp
+  local tmp host_val port_val
+  local redis_pub_port=16379
+  local postgres_pub_port=15432
+
+  RESTORE_ENDPOINTS_CHANGED=0
+  if [[ -f "${chatwiki_dir}/docker/.env" ]]; then
+    host_val="$(grep -E '^REDIS_PORT=' "${chatwiki_dir}/docker/.env" || true)"
+    [[ -n "$host_val" ]] && redis_pub_port="${host_val#REDIS_PORT=}"
+    host_val="$(grep -E '^POSTGRES_PORT=' "${chatwiki_dir}/docker/.env" || true)"
+    [[ -n "$host_val" ]] && postgres_pub_port="${host_val#POSTGRES_PORT=}"
+  fi
 
   shopt -s nullglob
   for cfg in \
@@ -82,30 +94,42 @@ restore_compose_service_endpoints() {
     tmp="$(mktemp)"
     section=""
     changed=0
+    local stale_host=0
     while IFS= read -r line || [[ -n "$line" ]]; do
       case "$line" in
         \[*\])
           section="${line#"["}"
           section="${section%"]"}"
           section="$(printf '%s' "$section" | tr '[:upper:]' '[:lower:]')"
+          stale_host=0
           printf '%s\n' "$line" >>"$tmp"
           ;;
         host\ =*|host=*)
-          if [[ "$section" == "redis" && "$line" != "host = chatwiki_redis_service" ]]; then
+          host_val="${line#*=}"
+          host_val="${host_val#"${host_val%%[![:space:]]*}"}"
+          host_val="${host_val%"${host_val##*[![:space:]]}"}"
+          if [[ "$section" == "redis" && "$host_val" == "host.docker.internal" ]]; then
             printf 'host = chatwiki_redis_service\n' >>"$tmp"
+            stale_host=1
             changed=1
-          elif [[ "$section" == "postgres" && "$line" != "host = chatwiki_postgres_service" ]]; then
+          elif [[ "$section" == "postgres" && "$host_val" == "host.docker.internal" ]]; then
             printf 'host = chatwiki_postgres_service\n' >>"$tmp"
+            stale_host=1
             changed=1
           else
+            stale_host=0
             printf '%s\n' "$line" >>"$tmp"
           fi
           ;;
         port\ =*|port=*)
-          if [[ "$section" == "redis" && "$line" != "port = 6379" ]]; then
+          port_val="${line#*=}"
+          port_val="${port_val#"${port_val%%[![:space:]]*}"}"
+          port_val="${port_val%"${port_val##*[![:space:]]}"}"
+          # Only rewrite published ports when this section used host.docker.internal.
+          if [[ "$stale_host" -eq 1 && "$section" == "redis" && "$port_val" == "$redis_pub_port" ]]; then
             printf 'port = 6379\n' >>"$tmp"
             changed=1
-          elif [[ "$section" == "postgres" && "$line" != "port = 5432" ]]; then
+          elif [[ "$stale_host" -eq 1 && "$section" == "postgres" && "$port_val" == "$postgres_pub_port" ]]; then
             printf 'port = 5432\n' >>"$tmp"
             changed=1
           else
@@ -118,12 +142,23 @@ restore_compose_service_endpoints() {
       esac
     done <"$cfg"
     if [[ "$changed" -eq 1 ]]; then
-      mv "$tmp" "$cfg"
-      echo "已恢复 compose 服务地址: $cfg"
+      # Preserve inode/mode/owner: overwrite in place instead of mv/replace.
+      cat "$tmp" >"$cfg"
+      rm -f "$tmp"
+      RESTORE_ENDPOINTS_CHANGED=1
+      echo "已清除 host-gateway 残留配置: $cfg"
     else
       rm -f "$tmp"
     fi
   done
+}
+
+reload_chatwiki_after_endpoint_restore() {
+  local docker_bin=("${DOCKER[@]:-docker}")
+  [[ "${RESTORE_ENDPOINTS_CHANGED:-0}" -eq 1 ]] || return 0
+  echo "配置已恢复，正在重启相关服务以加载新地址..."
+  "${docker_bin[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null 2>&1 || true
+  "${docker_bin[@]}" restart chatwiki_plugin chatwiki_go_push_service chatwiki_websocket >/dev/null 2>&1 || true
 }
 
 compose_files_args() {

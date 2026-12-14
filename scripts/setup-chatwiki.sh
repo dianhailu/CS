@@ -26,7 +26,7 @@ else
   echo "已存在 ChatWiki 仓库，跳过克隆"
 fi
 
-# Clear stale host.docker.internal patches from older setup versions.
+# Clear stale host.docker.internal patches from older setup versions only.
 restore_compose_service_endpoints "${CHATWIKI_DIR}"
 
 # code_run 容器以 uid 10001 运行，需可写日志目录；失败则中止，避免误报“已启动”
@@ -49,6 +49,8 @@ echo "启动服务..."
 ensure_compose_icc
 # Core may have crash-looped before ICC was fixed; bounce it once.
 "${DOCKER[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null 2>&1 || true
+# If endpoint restore changed mounted configs, bounce consumers that already started.
+reload_chatwiki_after_endpoint_restore
 
 echo
 echo "ChatWiki 已启动。"

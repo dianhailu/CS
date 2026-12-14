@@ -1,0 +1,28 @@
+# Route service discovery through the host-published ports when
+# Docker bridge ICC is blocked by bridge-nf-call-iptables.
+# Does not change host-wide sysctl / firewall policy.
+services:
+  chatwiki_go_core_service:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  chatwiki_go_push_service:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  chatwiki_websocket:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  chatwiki_plugin:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  chatwiki_code_run:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  chatwiki_gen_thumbnail:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  chatwiki_crawler:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  chatwiki_llm_runner:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

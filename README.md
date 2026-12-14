@@ -32,16 +32,14 @@ bash scripts/stop-chatwiki.sh
 
 ## 登录报「网络错误」
 
-前端把 `/manage/login` 的 **502** 显示成「网络错误」。常见原因是 Docker 桥接网络被 `bridge-nf-call-iptables` 拦住，导致核心服务连不上 Redis（日志里会出现 `Redis Ping Error`）。
+前端把 `/manage/login` 的 **502** 显示成「网络错误」。常见原因是 Docker 桥接 ICC 异常，核心服务连不上 Redis（日志：`Redis Ping Error`）。
 
-`scripts/setup-chatwiki.sh` 会自动执行：
+本仓库的部署脚本**不会**改主机防火墙/`bridge-nf-call-iptables`，而是：
 
-```bash
-sudo sysctl -w net.bridge.bridge-nf-call-iptables=0
-sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=0
-```
+1. 把 Redis/Postgres 配置改成走宿主机已发布端口（`host.docker.internal:16379/15432`）
+2. 用 `deploy/chatwiki/compose.host-gateway.yml` 给相关服务注入 `extra_hosts`
 
-若仍失败，重启核心服务后再试登录：
+若仍失败，重启核心服务后再试：
 
 ```bash
 docker exec chatwiki_go_core_service supervisorctl restart chatwiki

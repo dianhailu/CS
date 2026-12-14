@@ -5,6 +5,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/docker.sh
 source "${ROOT_DIR}/scripts/lib/docker.sh"
+# shellcheck source=lib/chatwiki-network.sh
+source "${ROOT_DIR}/scripts/lib/chatwiki-network.sh"
 
 CHATWIKI_DIR="${ROOT_DIR}/vendor/chatwiki"
 REPO_URL="${CHATWIKI_REPO_URL:-https://github.com/zhimaAi/chatwiki.git}"
@@ -15,7 +17,6 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 require_docker
-fix_docker_bridge_forwarding
 
 mkdir -p "${ROOT_DIR}/vendor"
 if [[ ! -d "${CHATWIKI_DIR}/.git" ]]; then
@@ -24,6 +25,9 @@ if [[ ! -d "${CHATWIKI_DIR}/.git" ]]; then
 else
   echo "已存在 ChatWiki 仓库，跳过克隆"
 fi
+
+# Prefer host-published Redis/Postgres ports (no host-wide firewall/sysctl change).
+apply_chatwiki_host_gateway_config "${CHATWIKI_DIR}"
 
 # code_run 容器以 uid 10001 运行，需可写日志目录；失败则中止，避免误报“已启动”
 mkdir -p "${CHATWIKI_DIR}/internal/app/code_run/logs"
@@ -34,11 +38,12 @@ if ! sudo chown -R 10001:10001 "${CHATWIKI_DIR}/internal/app/code_run/logs" 2>/d
   exit 1
 fi
 
+compose_files_args "${CHATWIKI_DIR}" "${ROOT_DIR}"
 cd "${CHATWIKI_DIR}/docker"
 echo "拉取镜像..."
-"${DOCKER[@]}" compose pull
+"${DOCKER[@]}" compose "${COMPOSE_FILE_ARGS[@]}" pull
 echo "启动服务..."
-"${DOCKER[@]}" compose up -d
+"${DOCKER[@]}" compose "${COMPOSE_FILE_ARGS[@]}" up -d
 
 echo
 echo "ChatWiki 已启动。"
@@ -46,6 +51,6 @@ echo "  管理后台: http://127.0.0.1:18080"
 echo "  默认账号: admin"
 echo "  默认密码: chatwiki.com@123"
 echo
-echo "查看状态: ${DOCKER[*]} compose -f ${CHATWIKI_DIR}/docker/docker-compose.yml ps"
-echo "查看日志: ${DOCKER[*]} compose -f ${CHATWIKI_DIR}/docker/docker-compose.yml logs -f"
+echo "查看状态: ${DOCKER[*]} compose ${COMPOSE_FILE_ARGS[*]} ps"
+echo "查看日志: ${DOCKER[*]} compose ${COMPOSE_FILE_ARGS[*]} logs -f"
 echo "停止服务: bash ${ROOT_DIR}/scripts/stop-chatwiki.sh"

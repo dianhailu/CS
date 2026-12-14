@@ -31,6 +31,10 @@ else
   echo "已存在 ChatWiki 仓库，跳过克隆"
 fi
 
+# code_run 容器以 uid 10001 运行，需可写日志目录
+mkdir -p "${CHATWIKI_DIR}/internal/app/code_run/logs"
+sudo chown -R 10001:10001 "${CHATWIKI_DIR}/internal/app/code_run/logs" || chown -R 10001:10001 "${CHATWIKI_DIR}/internal/app/code_run/logs" || true
+
 cd "${CHATWIKI_DIR}/docker"
 echo "拉取镜像..."
 docker compose pull

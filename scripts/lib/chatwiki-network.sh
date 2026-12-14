@@ -91,10 +91,10 @@ restore_compose_service_endpoints() {
           printf '%s\n' "$line" >>"$tmp"
           ;;
         host\ =*|host=*)
-          if [[ "$section" == "redis" ]]; then
+          if [[ "$section" == "redis" && "$line" != "host = chatwiki_redis_service" ]]; then
             printf 'host = chatwiki_redis_service\n' >>"$tmp"
             changed=1
-          elif [[ "$section" == "postgres" ]]; then
+          elif [[ "$section" == "postgres" && "$line" != "host = chatwiki_postgres_service" ]]; then
             printf 'host = chatwiki_postgres_service\n' >>"$tmp"
             changed=1
           else
@@ -102,10 +102,10 @@ restore_compose_service_endpoints() {
           fi
           ;;
         port\ =*|port=*)
-          if [[ "$section" == "redis" ]]; then
+          if [[ "$section" == "redis" && "$line" != "port = 6379" ]]; then
             printf 'port = 6379\n' >>"$tmp"
             changed=1
-          elif [[ "$section" == "postgres" ]]; then
+          elif [[ "$section" == "postgres" && "$line" != "port = 5432" ]]; then
             printf 'port = 5432\n' >>"$tmp"
             changed=1
           else

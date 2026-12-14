@@ -49,8 +49,8 @@ echo "启动服务..."
 ensure_compose_icc
 # Core may have crash-looped before ICC was fixed; bounce it once.
 "${DOCKER[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null 2>&1 || true
-# If endpoint restore changed mounted configs, bounce consumers that already started.
-reload_chatwiki_after_endpoint_restore
+# Reload consumers if this run (or a prior interrupted run) restored endpoints.
+reload_chatwiki_after_endpoint_restore "${CHATWIKI_DIR}"
 
 echo
 echo "ChatWiki 已启动。"

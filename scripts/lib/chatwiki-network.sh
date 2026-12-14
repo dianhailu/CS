@@ -67,23 +67,23 @@ ensure_compose_icc() {
   return 0
 }
 
-# Only undo older host-gateway patches (host.docker.internal / published ports).
+# Marker kept until consumers successfully reload restored configs.
+endpoint_reload_marker() {
+  printf '%s\n' "${1%/}/.cs-endpoint-reload-needed"
+}
+
+# Only undo older host-gateway patches (host.docker.internal).
 # Do not rewrite intentional external Redis/Postgres endpoints.
 # Sets RESTORE_ENDPOINTS_CHANGED=1 when any file was updated.
 restore_compose_service_endpoints() {
   local chatwiki_dir="$1"
   local cfg section= line= changed=0
-  local tmp host_val port_val
-  local redis_pub_port=16379
-  local postgres_pub_port=15432
+  local tmp host_val
+  local marker
+  local stale_host=0
 
   RESTORE_ENDPOINTS_CHANGED=0
-  if [[ -f "${chatwiki_dir}/docker/.env" ]]; then
-    host_val="$(grep -E '^REDIS_PORT=' "${chatwiki_dir}/docker/.env" || true)"
-    [[ -n "$host_val" ]] && redis_pub_port="${host_val#REDIS_PORT=}"
-    host_val="$(grep -E '^POSTGRES_PORT=' "${chatwiki_dir}/docker/.env" || true)"
-    [[ -n "$host_val" ]] && postgres_pub_port="${host_val#POSTGRES_PORT=}"
-  fi
+  marker="$(endpoint_reload_marker "$chatwiki_dir")"
 
   shopt -s nullglob
   for cfg in \
@@ -91,10 +91,11 @@ restore_compose_service_endpoints() {
     "${chatwiki_dir}/configs/message_service/config_pro.ini" \
     "${chatwiki_dir}/configs/plugin/config_pro.ini"; do
     [[ -f "$cfg" ]] || continue
-    tmp="$(mktemp)"
+    # Same-directory temp keeps rename atomic on the target filesystem.
+    tmp="$(mktemp "${cfg}.XXXXXX")"
     section=""
     changed=0
-    local stale_host=0
+    stale_host=0
     while IFS= read -r line || [[ -n "$line" ]]; do
       case "$line" in
         \[*\])
@@ -122,14 +123,11 @@ restore_compose_service_endpoints() {
           fi
           ;;
         port\ =*|port=*)
-          port_val="${line#*=}"
-          port_val="${port_val#"${port_val%%[![:space:]]*}"}"
-          port_val="${port_val%"${port_val##*[![:space:]]}"}"
-          # Only rewrite published ports when this section used host.docker.internal.
-          if [[ "$stale_host" -eq 1 && "$section" == "redis" && "$port_val" == "$redis_pub_port" ]]; then
+          # When host was host.docker.internal, always restore compose ports.
+          if [[ "$stale_host" -eq 1 && "$section" == "redis" ]]; then
             printf 'port = 6379\n' >>"$tmp"
             changed=1
-          elif [[ "$stale_host" -eq 1 && "$section" == "postgres" && "$port_val" == "$postgres_pub_port" ]]; then
+          elif [[ "$stale_host" -eq 1 && "$section" == "postgres" ]]; then
             printf 'port = 5432\n' >>"$tmp"
             changed=1
           else
@@ -142,23 +140,50 @@ restore_compose_service_endpoints() {
       esac
     done <"$cfg"
     if [[ "$changed" -eq 1 ]]; then
-      # Preserve inode/mode/owner: overwrite in place instead of mv/replace.
-      cat "$tmp" >"$cfg"
-      rm -f "$tmp"
+      chmod --reference="$cfg" "$tmp" 2>/dev/null || chmod "$(stat -c '%a' "$cfg")" "$tmp"
+      mv -f "$tmp" "$cfg"
       RESTORE_ENDPOINTS_CHANGED=1
       echo "已清除 host-gateway 残留配置: $cfg"
     else
       rm -f "$tmp"
     fi
   done
+
+  if [[ "$RESTORE_ENDPOINTS_CHANGED" -eq 1 ]]; then
+    : >"$marker"
+  fi
 }
 
 reload_chatwiki_after_endpoint_restore() {
+  local chatwiki_dir="${1:-}"
   local docker_bin=("${DOCKER[@]:-docker}")
-  [[ "${RESTORE_ENDPOINTS_CHANGED:-0}" -eq 1 ]] || return 0
+  local marker=""
+  local need_reload=0
+  local rc=0
+
+  if [[ -n "$chatwiki_dir" ]]; then
+    marker="$(endpoint_reload_marker "$chatwiki_dir")"
+    [[ -f "$marker" ]] && need_reload=1
+  fi
+  [[ "${RESTORE_ENDPOINTS_CHANGED:-0}" -eq 1 ]] && need_reload=1
+  [[ "$need_reload" -eq 1 ]] || return 0
+
   echo "配置已恢复，正在重启相关服务以加载新地址..."
-  "${docker_bin[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null 2>&1 || true
-  "${docker_bin[@]}" restart chatwiki_plugin chatwiki_go_push_service chatwiki_websocket >/dev/null 2>&1 || true
+  if ! "${docker_bin[@]}" exec chatwiki_go_core_service supervisorctl restart chatwiki >/dev/null; then
+    echo "错误: 无法重启 chatwiki 核心进程。" >&2
+    rc=1
+  fi
+  if ! "${docker_bin[@]}" restart chatwiki_plugin chatwiki_go_push_service chatwiki_websocket >/dev/null; then
+    echo "错误: 无法重启 plugin/push/websocket 容器。" >&2
+    rc=1
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    echo "请修复后重新运行 setup；将继续尝试重新加载。" >&2
+    [[ -n "$marker" ]] && : >"$marker"
+    return "$rc"
+  fi
+  [[ -n "$marker" ]] && rm -f "$marker"
+  return 0
 }
 
 compose_files_args() {

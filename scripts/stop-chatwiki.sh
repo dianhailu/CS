@@ -19,4 +19,7 @@ compose_files_args "${CHATWIKI_DIR}"
 
 cd "${CHATWIKI_DIR}/docker"
 "${DOCKER[@]}" compose "${COMPOSE_FILE_ARGS[@]}" down
+if [[ -f "${ROOT_DIR}/deploy/docker-compose.edge.yml" ]]; then
+  "${DOCKER[@]}" compose -f "${ROOT_DIR}/deploy/docker-compose.edge.yml" down >/dev/null 2>&1 || true
+fi
 echo "ChatWiki 已停止。"

@@ -1,0 +1,29 @@
+services:
+  caddy:
+    image: caddy:2.10
+    container_name: cs_caddy
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../data/caddy/certs:/certs:ro
+      - ../data/caddy/data:/data
+      - ../data/caddy/config:/config
+    environment:
+      TZ: Asia/Shanghai
+
+  cs_gateway:
+    image: node:22-bookworm
+    container_name: cs_gateway
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /app
+    env_file:
+      - ../.env.cs
+    volumes:
+      - ../services/cs-gateway:/app:ro
+      - ../data/cs-gateway:/data
+    environment:
+      TZ: Asia/Shanghai
+      CS_DATA_DIR: /data
+    command: ["node", "server.js"]

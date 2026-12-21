@@ -56,6 +56,10 @@ fi
 # Reload consumers if this run (or a prior interrupted run) restored endpoints.
 reload_chatwiki_after_endpoint_restore "${CHATWIKI_DIR}"
 
+# HTTPS edge + overseas channel gateway (YCloud / LiveChat / email / handoff).
+bash "${ROOT_DIR}/scripts/setup-gateway.sh"
+bash "${ROOT_DIR}/scripts/setup-https.sh"
+
 echo
 echo "ChatWiki 已启动。"
 echo "  管理后台: http://127.0.0.1:18080"

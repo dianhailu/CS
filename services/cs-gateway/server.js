@@ -390,11 +390,25 @@ async function markImapSeen(uids) {
   );
 }
 
-async function deliverAgentOrBot(convId, inboundText) {
+function replyMeta(replyTo) {
+  return replyTo ? { replyTo, sent: false } : {};
+}
+
+async function markReplySent(convId, replyTo) {
+  if (!replyTo) return;
+  await updateStore((store) => {
+    const conv = store.conversations[convId];
+    if (!conv) return;
+    for (const item of conv.messages) {
+      if (item.meta && item.meta.replyTo === replyTo) item.meta.sent = true;
+    }
+  });
+}
+
+async function deliverAgentOrBot(convId, inboundText, replyTo) {
   const snap = await updateStore((store) => {
     const conv = store.conversations[convId];
-    if (!conv) return null;
-    if (conv.status === "closed") conv.status = "bot";
+    if (!conv || conv.status === "closed") return null;
     return {
       id: conv.id,
       channel: conv.channel,
@@ -410,11 +424,12 @@ async function deliverAgentOrBot(convId, inboundText) {
     const notice = process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。";
     await updateStore((store) => {
       const conv = store.conversations[convId];
-      if (!conv) return;
+      if (!conv || conv.status === "closed") return;
       conv.status = "waiting";
-      addMessage(conv, "system", notice);
+      addMessage(conv, "system", notice, replyMeta(replyTo));
     });
-    await deliverOutbound(snap, notice);
+    await deliverIfOpen(snap, notice);
+    await markReplySent(convId, replyTo);
     return;
   }
   if (snap.status === "waiting" || snap.status === "manual") {
@@ -425,27 +440,30 @@ async function deliverAgentOrBot(convId, inboundText) {
     const notice = reply.answer || process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。";
     const applied = await commitIfBot(convId, (conv) => {
       conv.status = "waiting";
-      addMessage(conv, "bot", notice);
+      addMessage(conv, "bot", notice, replyMeta(replyTo));
     });
     if (!applied) return;
     await deliverIfOpen(snap, notice);
+    await markReplySent(convId, replyTo);
     return;
   }
   if (reply.ok && reply.answer) {
     const applied = await commitIfBot(convId, (conv) => {
-      addMessage(conv, "bot", reply.answer);
+      addMessage(conv, "bot", reply.answer, replyMeta(replyTo));
     });
     if (!applied) return;
     await deliverIfOpen(snap, reply.answer);
+    await markReplySent(convId, replyTo);
     return;
   }
   const fallback = process.env.CS_BOT_FALLBACK || "机器人暂时无法回复，已转人工，请稍候。";
   const applied = await commitIfBot(convId, (conv) => {
     conv.status = "waiting";
-    addMessage(conv, "system", fallback, { error: reply.error || "empty answer" });
+    addMessage(conv, "system", fallback, { ...replyMeta(replyTo), error: reply.error || "empty answer" });
   });
   if (!applied) return;
   await deliverIfOpen(snap, fallback);
+  await markReplySent(convId, replyTo);
 }
 
 async function deliverOutbound(conv, text) {
@@ -580,27 +598,41 @@ async function handleYcloud(req, res) {
           else if (msg.type === "interactive") {
             text = msg.interactive?.button_reply?.title || msg.interactive?.list_reply?.title || "[interactive]";
           } else text = `[${msg.type || "message"}]`;
-          const action = await updateStore((store) => {
+          const pending = await updateStore((store) => {
             const conv = getConv(store, "whatsapp", peer, { name: msg.customerProfile?.name || peer });
             const existing = msg.wamid
               ? conv.messages.find((item) => item.meta && item.meta.wamid === msg.wamid)
               : null;
             if (existing) {
-              if (existing.meta.handled) return "done";
-              const idx = conv.messages.indexOf(existing);
-              if (conv.messages.slice(idx + 1).some((item) => item.role !== "customer")) {
+              if (existing.meta.handled) return { action: "done" };
+              if (conv.status === "closed") {
                 existing.meta.handled = true;
-                return "done";
+                return { action: "done" };
               }
-              return "resume";
+              const reply = conv.messages.find((item) => item.meta && item.meta.replyTo === msg.wamid);
+              if (reply && reply.meta.sent) {
+                existing.meta.handled = true;
+                return { action: "done" };
+              }
+              if (reply) return { action: "resend", text: reply.text };
+              return { action: "resume" };
             }
+            if (conv.status === "closed") conv.status = "bot";
             conv.lastInboundAt = Date.now();
             addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type, handled: false });
-            return "new";
+            return { action: "new" };
           });
-          if (action === "done") return;
+          if (pending.action === "done") return;
           try {
-            await deliverAgentOrBot(id, text);
+            if (pending.action === "resend") {
+              const conv = loadStore().conversations[id];
+              if (conv && conv.status !== "closed" && conv.status !== "manual") {
+                await deliverOutbound(conv, pending.text);
+                await markReplySent(id, msg.wamid);
+              }
+            } else {
+              await deliverAgentOrBot(id, text, msg.wamid);
+            }
           } catch (err) {
             await updateStore((store) => {
               const conv = store.conversations[id];
@@ -651,6 +683,7 @@ async function handleEmailInbound(req, res) {
   await withConversation(id, async () => {
     await updateStore((store) => {
       const conv = getConv(store, "email", from, { name: body.fromName || from });
+      if (conv.status === "closed") conv.status = "bot";
       conv.subject = subject.startsWith("Re:") ? subject : `Re: ${subject}`;
       conv.lastInboundAt = Date.now();
       addMessage(conv, "customer", text, { subject });
@@ -681,6 +714,7 @@ async function ingestEmailMessages(items) {
     await withConversation(id, async () => {
       await updateStore((store) => {
         const conv = getConv(store, "email", from, { name: item.name || from });
+        if (conv.status === "closed") conv.status = "bot";
         conv.subject = item.subject ? (String(item.subject).startsWith("Re:") ? item.subject : `Re: ${item.subject}`) : "Re: support";
         conv.lastInboundAt = Date.now();
         addMessage(conv, "customer", text, { subject: item.subject || "" });

@@ -36,6 +36,7 @@
     let visitorToken = localStorage.getItem("csVisitorToken") || "";
     let sessionReady = false;
     let sessionPromise = null;
+    let sending = false;
     const log = document.getElementById("log");
     const statusEl = document.getElementById("status");
     const textInput = document.getElementById("text");
@@ -48,6 +49,10 @@
     function setComposerEnabled(enabled) {
       textInput.disabled = !enabled;
       sendButton.disabled = !enabled;
+    }
+
+    function refreshComposer() {
+      setComposerEnabled(sessionReady && !sending);
     }
 
     function authHeaders() {
@@ -74,7 +79,7 @@
           localStorage.setItem("csVisitor", visitorId);
           localStorage.setItem("csVisitorToken", visitorToken);
           sessionReady = true;
-          setComposerEnabled(true);
+          refreshComposer();
         })().finally(() => {
           sessionPromise = null;
         });
@@ -92,11 +97,19 @@
     }
 
     async function pull(retried) {
-      if (!sessionReady) return;
+      if (!sessionReady) {
+        try {
+          await ensureSession();
+          setStatus("");
+        } catch (err) {
+          setStatus(err.message || "会话初始化失败");
+          return;
+        }
+      }
       const res = await fetch("/cs/livechat/messages", { headers: authHeaders() });
       if (res.status === 401 && !retried) {
         sessionReady = false;
-        setComposerEnabled(false);
+        refreshComposer();
         await ensureSession();
         return pull(true);
       }
@@ -117,9 +130,11 @@
     document.getElementById("send").onsubmit = async (ev) => {
       ev.preventDefault();
       const text = textInput.value.trim();
-      if (!text || !sessionReady) return;
-      setComposerEnabled(false);
+      if (!text || !sessionReady || sending) return;
+      sending = true;
+      refreshComposer();
       setStatus("");
+      let accepted = false;
       try {
         let res = await postMessage(text);
         if (res.status === 401) {
@@ -133,13 +148,21 @@
           textInput.value = text;
           return;
         }
+        accepted = true;
         textInput.value = "";
-        await pull();
+        try {
+          await pull();
+        } catch (err) {
+          setStatus(err.message || "消息已发送，刷新失败");
+        }
       } catch (err) {
-        setStatus(err.message || "发送失败，请稍后重试");
-        textInput.value = text;
+        if (!accepted) {
+          setStatus(err.message || "发送失败，请稍后重试");
+          textInput.value = text;
+        }
       } finally {
-        if (sessionReady) setComposerEnabled(true);
+        sending = false;
+        refreshComposer();
       }
     };
 

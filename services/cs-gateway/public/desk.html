@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>客服坐席台</title>
+  <style>
+    :root { color-scheme: light; font-family: sans-serif; }
+    body { margin: 0; display: grid; grid-template-columns: 280px 1fr; height: 100vh; }
+    aside { border-right: 1px solid #ddd; overflow: auto; }
+    header { padding: 12px; border-bottom: 1px solid #ddd; }
+    .item { display: block; width: 100%; text-align: left; padding: 10px 12px; border: 0; border-bottom: 1px solid #eee; background: #fff; cursor: pointer; }
+    .item.active { background: #f3f6ff; }
+    main { display: flex; flex-direction: column; }
+    #log { flex: 1; overflow: auto; padding: 16px; }
+    .msg { margin: 0 0 10px; }
+    .msg b { display: inline-block; min-width: 64px; }
+    form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #ddd; }
+    input, button, select { font: inherit; padding: 8px; }
+    #text { flex: 1; }
+    .muted { color: #666; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <aside>
+    <header>
+      <div>坐席台</div>
+      <input id="password" type="password" placeholder="坐席密码" />
+      <button id="login" type="button">进入</button>
+      <div id="hint" class="muted"></div>
+    </header>
+    <div id="list"></div>
+  </aside>
+  <main>
+    <header>
+      <strong id="title">选择会话</strong>
+      <span id="status" class="muted"></span>
+      <button id="toBot" type="button">交回机器人</button>
+      <button id="close" type="button">结束</button>
+    </header>
+    <div id="log"></div>
+    <form id="reply">
+      <input id="text" placeholder="回复客户" />
+      <button type="submit">发送</button>
+    </form>
+  </main>
+  <script>
+    const state = { password: sessionStorage.getItem("csDesk") || "", current: null };
+    const $ = (id) => document.getElementById(id);
+    $("password").value = state.password;
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: {
+          "Content-Type": "application/json",
+          "X-CS-Desk-Password": state.password,
+          ...(opts.headers || {}),
+        },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      return data;
+    }
+
+    async function refreshList() {
+      const data = await api("/cs/api/conversations");
+      $("list").innerHTML = data.conversations.map((c) => `
+        <button class="item ${state.current === c.id ? "active" : ""}" data-id="${escapeHtml(c.id)}">
+          <div>${escapeHtml(c.name || c.peer)}</div>
+          <div class="muted">${escapeHtml(c.channel)} · ${escapeHtml(c.status)}</div>
+          <div class="muted">${escapeHtml(c.lastMessage || "")}</div>
+        </button>`).join("");
+    }
+
+    async function openConv(id) {
+      state.current = id;
+      const data = await api("/cs/api/conversations/" + encodeURIComponent(id));
+      const c = data.conversation;
+      $("title").textContent = `${c.name || c.peer} (${c.channel})`;
+      $("status").textContent = c.status;
+      $("log").innerHTML = c.messages.map((m) => `<p class="msg"><b>${escapeHtml(m.role)}</b> ${escapeHtml(m.text)}</p>`).join("");
+      $("log").scrollTop = $("log").scrollHeight;
+      await refreshList();
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+    }
+
+    $("login").onclick = async () => {
+      state.password = $("password").value;
+      sessionStorage.setItem("csDesk", state.password);
+      try {
+        await refreshList();
+        $("hint").textContent = "已登录";
+      } catch (err) {
+        $("hint").textContent = err.message;
+      }
+    };
+    $("list").onclick = (ev) => {
+      const btn = ev.target.closest("[data-id]");
+      if (btn) openConv(btn.dataset.id);
+    };
+    $("reply").onsubmit = async (ev) => {
+      ev.preventDefault();
+      if (!state.current || !$("text").value.trim()) return;
+      await api("/cs/api/reply", { method: "POST", body: JSON.stringify({ id: state.current, text: $("text").value.trim() }) });
+      $("text").value = "";
+      await openConv(state.current);
+    };
+    $("toBot").onclick = async () => {
+      if (!state.current) return;
+      await api("/cs/api/status", { method: "POST", body: JSON.stringify({ id: state.current, status: "bot" }) });
+      await openConv(state.current);
+    };
+    $("close").onclick = async () => {
+      if (!state.current) return;
+      await api("/cs/api/status", { method: "POST", body: JSON.stringify({ id: state.current, status: "closed" }) });
+      await openConv(state.current);
+    };
+    if (state.password) $("login").click();
+    setInterval(() => { if (state.password) refreshList().then(() => state.current && openConv(state.current)).catch(() => {}); }, 4000);
+  </script>
+</body>
+</html>

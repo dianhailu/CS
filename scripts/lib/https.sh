@@ -83,6 +83,9 @@ render_caddyfile() {
 
 ${admin} {
 ${tls_block}	encode gzip
+	request_body {
+		max_size 1MB
+	}
 	handle /cs* {
 		reverse_proxy 127.0.0.1:${CS_GATEWAY_PORT:-19090}
 	}

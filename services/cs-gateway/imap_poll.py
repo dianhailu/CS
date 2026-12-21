@@ -2,11 +2,13 @@
 import email
 import imaplib
 import json
+import ssl
 import sys
 from email.header import decode_header
 
 cfg = json.load(sys.stdin)
-client = imaplib.IMAP4_SSL(cfg["host"], int(cfg.get("port") or 993))
+context = ssl.create_default_context()
+client = imaplib.IMAP4_SSL(cfg["host"], int(cfg.get("port") or 993), ssl_context=context)
 client.login(cfg.get("user") or "", cfg.get("pass") or "")
 client.select(cfg.get("mailbox") or "INBOX")
 typ, data = client.search(None, "UNSEEN")

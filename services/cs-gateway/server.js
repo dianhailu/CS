@@ -13,6 +13,7 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const STORE_PATH = path.join(DATA_DIR, "store.json");
 const HANDOFF_RE = /(转人工|人工客服|人工|human agent|talk to (a )?human|\bagent\b)/i;
 const WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_BODY_BYTES = Number(process.env.CS_MAX_BODY_BYTES || 1024 * 1024);
 
 function loadEnvFile(file) {
   if (!file || !fs.existsSync(file)) return;
@@ -105,8 +106,27 @@ function json(res, code, body) {
 
 function readRaw(req) {
   return new Promise((resolve, reject) => {
+    const declared = Number(req.headers["content-length"] || 0);
+    if (declared > MAX_BODY_BYTES) {
+      const err = new Error("request body too large");
+      err.statusCode = 413;
+      reject(err);
+      req.resume();
+      return;
+    }
     const chunks = [];
-    req.on("data", (c) => chunks.push(c));
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        const err = new Error("request body too large");
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
@@ -131,7 +151,7 @@ function timingSafeEqualHex(a, b) {
 }
 
 function verifyYcloudSignature(rawBody, header, secret) {
-  if (!secret) return true;
+  if (!secret) return false;
   if (!header) return false;
   const fields = Object.fromEntries(
     header.split(",").map((part) => {
@@ -323,9 +343,24 @@ function serveStatic(req, res, filePath, type) {
   fs.createReadStream(filePath).pipe(res);
 }
 
+function secretsEqual(given, expected) {
+  const a = Buffer.from(String(given || ""));
+  const b = Buffer.from(String(expected || ""));
+  if (!expected || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function looksLikeEmail(value) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
 async function handleYcloud(req, res) {
   const raw = await readRaw(req);
   const secret = process.env.YCLOUD_WEBHOOK_SECRET || "";
+  if (!secret) {
+    json(res, 503, { error: "YCLOUD_WEBHOOK_SECRET is not configured" });
+    return;
+  }
   if (!verifyYcloudSignature(raw, req.headers["ycloud-signature"], secret)) {
     json(res, 401, { error: "invalid signature" });
     return;
@@ -370,12 +405,22 @@ async function handleYcloud(req, res) {
 }
 
 async function handleEmailInbound(req, res) {
+  const secret = process.env.EMAIL_WEBHOOK_SECRET || "";
+  if (!secret) {
+    json(res, 503, { error: "EMAIL_WEBHOOK_SECRET is not configured" });
+    return;
+  }
+  const given = req.headers["x-cs-email-secret"] || "";
+  if (!secretsEqual(given, secret)) {
+    json(res, 401, { error: "invalid email webhook secret" });
+    return;
+  }
   const body = await readJson(req);
   const from = String(body.from || body.sender || "").trim().toLowerCase();
   const text = String(body.text || body.body || body["stripped-text"] || "").trim();
   const subject = String(body.subject || "support");
-  if (!from || !text) {
-    json(res, 400, { error: "from and text required" });
+  if (!from || !text || !looksLikeEmail(from)) {
+    json(res, 400, { error: "valid from and text required" });
     return;
   }
   const store = loadStore();
@@ -572,7 +617,7 @@ const server = http.createServer(async (req, res) => {
     json(res, 404, { error: "not found" });
   } catch (err) {
     console.error(err);
-    json(res, 500, { error: err.message || "server error" });
+    json(res, err.statusCode || 500, { error: err.message || "server error" });
   }
 });
 

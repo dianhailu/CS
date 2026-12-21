@@ -35,7 +35,8 @@ bash scripts/stop-chatwiki.sh
 - ChatWiki 源码拉取到 `vendor/chatwiki/`（已 gitignore，不提交进本仓库）。
 - 社区版 WhatsApp 只接阿里云 ChatApp。海外 WABA 走本仓库的 YCloud 网关：客户来信 → 机器人或转人工 → 坐席在 `/cs/` 回复。
 - 社区版 ChatWiki 自带 LiveChat 仍不能转人工。需要转人工时用 `/cs/livechat`。
-- 邮箱通道支持 IMAP 收信、SMTP 回信，以及 `POST /cs/webhooks/email`。
+- 邮箱通道支持 IMAP 收信、SMTP 回信。HTTP 入站 `POST /cs/webhooks/email` 必须带 `X-CS-Email-Secret`，且 `.env.cs` 里要配置 `EMAIL_WEBHOOK_SECRET`。
+- YCloud 回调必须配置 `YCLOUD_WEBHOOK_SECRET`；未配置时网关拒绝未签名请求。
 - 官方 compose 会拉起 Redis、Postgres(pgvector)、Go 核心服务、WebSocket、NSQ 等容器。
 - 生产使用请修改 `vendor/chatwiki/docker/.env` 中的 Redis/Postgres 密码，并尽快改掉默认管理员密码。
 - 公司/团队商用需遵守 [ChatWiki Open Source License](https://github.com/zhimaAi/chatwiki/blob/main/LICENSE)，必要时联系官方获取商业授权。

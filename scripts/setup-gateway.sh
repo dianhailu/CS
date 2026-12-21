@@ -13,6 +13,16 @@ ENV_FILE="${ROOT_DIR}/.env.cs"
 if [[ ! -f "$ENV_FILE" ]]; then
   cp "${ROOT_DIR}/.env.cs.example" "$ENV_FILE"
 fi
+if ! grep -q '^EMAIL_WEBHOOK_SECRET=.\+' "$ENV_FILE"; then
+  secret="$(openssl rand -hex 24)"
+  if grep -q '^EMAIL_WEBHOOK_SECRET=' "$ENV_FILE"; then
+    sed -i "s/^EMAIL_WEBHOOK_SECRET=.*/EMAIL_WEBHOOK_SECRET=${secret}/" "$ENV_FILE"
+  else
+    printf '\nEMAIL_WEBHOOK_SECRET=%s\n' "$secret" >>"$ENV_FILE"
+  fi
+  umask 077
+  printf '%s\n' "$secret" >"${ROOT_DIR}/data/cs-gateway/email-webhook-secret.txt"
+fi
 
 python3 - "$ENV_FILE" <<'PY'
 import json, os, sys, urllib.parse, urllib.request

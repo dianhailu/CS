@@ -483,15 +483,28 @@ function clientIp(req) {
   return remote || "unknown";
 }
 
-function allowRate(key, limit, windowMs) {
+function recentHits(key, windowMs) {
   const now = Date.now();
   const recent = (rateHits.get(key) || []).filter((at) => now - at < windowMs);
-  if (recent.length >= limit) {
-    rateHits.set(key, recent);
-    return false;
-  }
-  recent.push(now);
   rateHits.set(key, recent);
+  return recent;
+}
+
+function allowRate(key, limit, windowMs) {
+  return allowRates([{ key, limit, windowMs }]);
+}
+
+function allowRates(checks) {
+  const prepared = checks.map((check) => ({
+    ...check,
+    recent: recentHits(check.key, check.windowMs),
+  }));
+  if (prepared.some((check) => check.recent.length >= check.limit)) return false;
+  const now = Date.now();
+  for (const check of prepared) {
+    check.recent.push(now);
+    rateHits.set(check.key, check.recent);
+  }
   return true;
 }
 
@@ -567,22 +580,38 @@ async function handleYcloud(req, res) {
           else if (msg.type === "interactive") {
             text = msg.interactive?.button_reply?.title || msg.interactive?.list_reply?.title || "[interactive]";
           } else text = `[${msg.type || "message"}]`;
-          const stored = await updateStore((store) => {
+          const action = await updateStore((store) => {
             const conv = getConv(store, "whatsapp", peer, { name: msg.customerProfile?.name || peer });
-            if (msg.wamid && conv.messages.some((item) => item.meta && item.meta.wamid === msg.wamid)) {
-              return false;
+            const existing = msg.wamid
+              ? conv.messages.find((item) => item.meta && item.meta.wamid === msg.wamid)
+              : null;
+            if (existing) {
+              if (existing.meta.handled) return "done";
+              const idx = conv.messages.indexOf(existing);
+              if (conv.messages.slice(idx + 1).some((item) => item.role !== "customer")) {
+                existing.meta.handled = true;
+                return "done";
+              }
+              return "resume";
             }
             conv.lastInboundAt = Date.now();
-            addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type });
-            return true;
+            addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type, handled: false });
+            return "new";
           });
-          if (!stored) return;
+          if (action === "done") return;
           try {
             await deliverAgentOrBot(id, text);
           } catch (err) {
             await updateStore((store) => {
               const conv = store.conversations[id];
               if (conv) addMessage(conv, "system", `发送失败: ${err.message}`);
+            });
+          }
+          if (msg.wamid) {
+            await updateStore((store) => {
+              const conv = store.conversations[id];
+              const existing = conv?.messages.find((item) => item.meta && item.meta.wamid === msg.wamid);
+              if (existing) existing.meta.handled = true;
             });
           }
         });
@@ -741,7 +770,10 @@ const server = http.createServer(async (req, res) => {
         json(res, 401, { error: "livechat token required" });
         return;
       }
-      if (!allowRate(`livechat-msg:${peer}`, 20, 60 * 1000) || !allowRate(`livechat-ip:${clientIp(req)}`, 60, 60 * 1000)) {
+      if (!allowRates([
+        { key: `livechat-msg:${peer}`, limit: 20, windowMs: 60 * 1000 },
+        { key: `livechat-ip:${clientIp(req)}`, limit: 60, windowMs: 60 * 1000 },
+      ])) {
         json(res, 429, { error: "too many livechat messages" });
         return;
       }

@@ -15,6 +15,7 @@
     input { flex: 1; padding: 8px; }
     button { padding: 8px 12px; }
     .muted { color: #666; font-size: 12px; }
+    #status { color: #a33; font-size: 12px; padding: 0 12px 8px; min-height: 16px; }
   </style>
 </head>
 <body>
@@ -24,63 +25,129 @@
       <div class="muted">发送“转人工”可接入坐席</div>
     </header>
     <div id="log"></div>
+    <div id="status"></div>
     <form id="send">
-      <input id="text" placeholder="请输入消息" />
-      <button type="submit">发送</button>
+      <input id="text" placeholder="请输入消息" disabled />
+      <button type="submit" disabled>发送</button>
     </form>
   </div>
   <script>
     let visitorId = localStorage.getItem("csVisitor") || "";
     let visitorToken = localStorage.getItem("csVisitorToken") || "";
+    let sessionReady = false;
+    let sessionPromise = null;
     const log = document.getElementById("log");
+    const statusEl = document.getElementById("status");
+    const textInput = document.getElementById("text");
+    const sendButton = document.querySelector("#send button");
+
+    function setStatus(text) {
+      statusEl.textContent = text || "";
+    }
+
+    function setComposerEnabled(enabled) {
+      textInput.disabled = !enabled;
+      sendButton.disabled = !enabled;
+    }
+
     function authHeaders() {
       return {
         "X-CS-Visitor-Id": visitorId,
         "X-CS-Livechat-Token": visitorToken,
       };
     }
-    async function ensureSession() {
-      const res = await fetch("/cs/livechat/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify(visitorId && visitorToken ? { visitorId } : {}),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.visitorId || !data.token) throw new Error(data.error || "session failed");
-      visitorId = data.visitorId;
-      visitorToken = data.token;
-      localStorage.setItem("csVisitor", visitorId);
-      localStorage.setItem("csVisitorToken", visitorToken);
+
+    function ensureSession() {
+      if (!sessionPromise) {
+        sessionPromise = (async () => {
+          const res = await fetch("/cs/livechat/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...authHeaders() },
+            body: JSON.stringify(visitorId && visitorToken ? { visitorId } : {}),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.visitorId || !data.token) {
+            throw new Error(data.error || "session failed");
+          }
+          visitorId = data.visitorId;
+          visitorToken = data.token;
+          localStorage.setItem("csVisitor", visitorId);
+          localStorage.setItem("csVisitorToken", visitorToken);
+          sessionReady = true;
+          setComposerEnabled(true);
+        })().finally(() => {
+          sessionPromise = null;
+        });
+      }
+      return sessionPromise;
     }
+
     function render(messages) {
       log.innerHTML = (messages || []).map((m) => `<p class="msg ${m.role}">${escapeHtml(m.text)}</p>`).join("");
       log.scrollTop = log.scrollHeight;
     }
+
     function escapeHtml(s) {
       return String(s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
     }
-    async function pull() {
+
+    async function pull(retried) {
+      if (!sessionReady) return;
       const res = await fetch("/cs/livechat/messages", { headers: authHeaders() });
-      if (res.status === 401) {
+      if (res.status === 401 && !retried) {
+        sessionReady = false;
+        setComposerEnabled(false);
         await ensureSession();
-        return pull();
+        return pull(true);
       }
-      const data = await res.json();
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (!data || !Array.isArray(data.messages)) return;
       render(data.messages);
     }
-    document.getElementById("send").onsubmit = async (ev) => {
-      ev.preventDefault();
-      const text = document.getElementById("text").value.trim();
-      if (!text) return;
-      document.getElementById("text").value = "";
-      await fetch("/cs/livechat/message", {
+
+    async function postMessage(text) {
+      return fetch("/cs/livechat/message", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ visitorId, text }),
       });
-      await pull();
+    }
+
+    document.getElementById("send").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const text = textInput.value.trim();
+      if (!text || !sessionReady) return;
+      setComposerEnabled(false);
+      setStatus("");
+      try {
+        let res = await postMessage(text);
+        if (res.status === 401) {
+          sessionReady = false;
+          await ensureSession();
+          res = await postMessage(text);
+        }
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setStatus(data.error || "发送失败，请稍后重试");
+          textInput.value = text;
+          return;
+        }
+        textInput.value = "";
+        await pull();
+      } catch (err) {
+        setStatus(err.message || "发送失败，请稍后重试");
+        textInput.value = text;
+      } finally {
+        if (sessionReady) setComposerEnabled(true);
+      }
     };
-    ensureSession().then(pull).catch(() => {});
+
+    ensureSession()
+      .then(() => pull())
+      .catch((err) => {
+        setStatus(err.message || "会话初始化失败");
+      });
     setInterval(() => { pull().catch(() => {}); }, 2500);
   </script>
 </body>

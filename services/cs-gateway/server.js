@@ -35,7 +35,9 @@ function loadEnvFile(file) {
 loadEnvFile(process.env.CS_ENV_FILE);
 loadEnvFile(path.join(__dirname, "../../.env.cs"));
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+fs.chmodSync(DATA_DIR, 0o700);
+if (fs.existsSync(STORE_PATH)) fs.chmodSync(STORE_PATH, 0o600);
 
 function nowIso() {
   return new Date().toISOString();
@@ -50,8 +52,9 @@ function loadStore() {
 
 function saveStore(store) {
   const tmp = STORE_PATH + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, STORE_PATH);
+  fs.chmodSync(STORE_PATH, 0o600);
 }
 
 function withStoreLock(fn) {
@@ -65,6 +68,8 @@ function withStoreLock(fn) {
 
 const convChains = new Map();
 const pendingYcloudEvents = new Set();
+const rateHits = new Map();
+const LIVECHAT_TEXT_MAX = 4000;
 
 function withConversation(id, fn) {
   const prev = convChains.get(id) || Promise.resolve();
@@ -462,11 +467,42 @@ function windowOpen(conv) {
 }
 
 function requireDesk(req, store) {
-  const header = req.headers["x-cs-desk-password"] || "";
-  const url = new URL(req.url, "http://127.0.0.1");
-  const q = url.searchParams.get("password") || "";
-  const given = header || q;
-  return given && given === store.deskPassword;
+  return secretsEqual(req.headers["x-cs-desk-password"] || "", store.deskPassword || "");
+}
+
+function hashToken(token) {
+  return crypto.createHash("sha256").update(String(token || "")).digest("hex");
+}
+
+function clientIp(req) {
+  const remote = req.socket.remoteAddress || "";
+  if (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1") {
+    const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    if (forwarded) return forwarded;
+  }
+  return remote || "unknown";
+}
+
+function allowRate(key, limit, windowMs) {
+  const now = Date.now();
+  const recent = (rateHits.get(key) || []).filter((at) => now - at < windowMs);
+  if (recent.length >= limit) {
+    rateHits.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  rateHits.set(key, recent);
+  return true;
+}
+
+function livechatTokenOk(conv, token) {
+  return Boolean(conv?.livechatTokenHash && token && secretsEqual(hashToken(token), conv.livechatTokenHash));
+}
+
+function publicConversation(conv) {
+  if (!conv) return conv;
+  const { livechatTokenHash, ...rest } = conv;
+  return rest;
 }
 
 function serveStatic(req, res, filePath, type) {
@@ -665,23 +701,63 @@ const server = http.createServer(async (req, res) => {
       await handleEmailInbound(req, res);
       return;
     }
+    if (req.method === "POST" && url.pathname === "/cs/livechat/session") {
+      const body = await readJson(req);
+      const peer = String(body.visitorId || req.headers["x-cs-visitor-id"] || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+      const token = String(req.headers["x-cs-livechat-token"] || "");
+      const existing = peer ? loadStore().conversations[convId("livechat", peer)] : null;
+      if (existing && livechatTokenOk(existing, token)) {
+        json(res, 200, { visitorId: peer, token });
+        return;
+      }
+      if (!allowRate(`livechat-session:${clientIp(req)}`, 10, 10 * 60 * 1000)) {
+        json(res, 429, { error: "too many livechat sessions" });
+        return;
+      }
+      const visitorId = crypto.randomBytes(12).toString("hex");
+      const issued = crypto.randomBytes(24).toString("base64url");
+      await updateStore((store) => {
+        const conv = getConv(store, "livechat", visitorId, { name: body.name || visitorId });
+        conv.livechatTokenHash = hashToken(issued);
+      });
+      json(res, 200, { visitorId, token: issued });
+      return;
+    }
     if (req.method === "POST" && url.pathname === "/cs/livechat/message") {
       const body = await readJson(req);
-      const peer = String(body.visitorId || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+      const peer = String(body.visitorId || req.headers["x-cs-visitor-id"] || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
       const text = String(body.text || "").trim();
+      const token = String(req.headers["x-cs-livechat-token"] || "");
       if (!peer || !text) {
         json(res, 400, { error: "visitorId and text required" });
         return;
       }
+      if (text.length > LIVECHAT_TEXT_MAX) {
+        json(res, 400, { error: "text too long" });
+        return;
+      }
       const id = convId("livechat", peer);
+      if (!livechatTokenOk(loadStore().conversations[id], token)) {
+        json(res, 401, { error: "livechat token required" });
+        return;
+      }
+      if (!allowRate(`livechat-msg:${peer}`, 20, 60 * 1000) || !allowRate(`livechat-ip:${clientIp(req)}`, 60, 60 * 1000)) {
+        json(res, 429, { error: "too many livechat messages" });
+        return;
+      }
       await withConversation(id, async () => {
         const started = await updateStore((store) => {
-          const conv = getConv(store, "livechat", peer, { name: body.name || peer });
+          const conv = store.conversations[id];
+          if (!conv || !livechatTokenOk(conv, token)) return null;
           if (conv.status === "closed") conv.status = "bot";
           conv.lastInboundAt = Date.now();
           addMessage(conv, "customer", text);
           return { status: conv.status, before: conv.messages.length };
         });
+        if (!started) {
+          json(res, 401, { error: "livechat token required" });
+          return;
+        }
         if (HANDOFF_RE.test(text)) {
           await updateStore((store) => {
             const conv = store.conversations[id];
@@ -706,9 +782,18 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === "GET" && url.pathname === "/cs/livechat/messages") {
-      const peer = String(url.searchParams.get("visitorId") || "").replace(/[^a-zA-Z0-9_-]/g, "");
+      const peer = String(req.headers["x-cs-visitor-id"] || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+      const token = String(req.headers["x-cs-livechat-token"] || "");
       const conv = store.conversations[convId("livechat", peer)];
-      json(res, 200, { status: conv?.status || "bot", messages: conv?.messages || [] });
+      if (!peer || !livechatTokenOk(conv, token)) {
+        json(res, 401, { error: "livechat token required" });
+        return;
+      }
+      if (!allowRate(`livechat-poll:${peer}`, 60, 60 * 1000)) {
+        json(res, 429, { error: "too many livechat polls" });
+        return;
+      }
+      json(res, 200, { status: conv.status || "bot", messages: conv.messages || [] });
       return;
     }
 
@@ -718,8 +803,13 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (req.method === "GET" && url.pathname === "/cs/api/conversations") {
-        const list = Object.values(store.conversations).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
-        json(res, 200, { conversations: list.map(({ messages, ...rest }) => rest) });
+        const list = Object.values(store.conversations)
+          .filter((conv) => (conv.messages || []).length)
+          .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+        json(res, 200, { conversations: list.map((conv) => {
+          const { messages, livechatTokenHash, ...rest } = conv;
+          return rest;
+        }) });
         return;
       }
       if (req.method === "GET" && url.pathname.startsWith("/cs/api/conversations/")) {
@@ -729,7 +819,7 @@ const server = http.createServer(async (req, res) => {
           json(res, 404, { error: "not found" });
           return;
         }
-        json(res, 200, { conversation: conv });
+        json(res, 200, { conversation: publicConversation(conv) });
         return;
       }
       if (req.method === "POST" && url.pathname === "/cs/api/reply") {
@@ -759,7 +849,7 @@ const server = http.createServer(async (req, res) => {
             addMessage(conv, "agent", text);
             return conv;
           });
-          json(res, 200, { ok: true, conversation: saved });
+          json(res, 200, { ok: true, conversation: publicConversation(saved) });
         });
         return;
       }

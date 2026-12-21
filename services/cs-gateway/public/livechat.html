@@ -30,9 +30,28 @@
     </form>
   </div>
   <script>
-    const visitorId = localStorage.getItem("csVisitor") || (crypto.randomUUID().replace(/-/g, "").slice(0, 24));
-    localStorage.setItem("csVisitor", visitorId);
+    let visitorId = localStorage.getItem("csVisitor") || "";
+    let visitorToken = localStorage.getItem("csVisitorToken") || "";
     const log = document.getElementById("log");
+    function authHeaders() {
+      return {
+        "X-CS-Visitor-Id": visitorId,
+        "X-CS-Livechat-Token": visitorToken,
+      };
+    }
+    async function ensureSession() {
+      const res = await fetch("/cs/livechat/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify(visitorId && visitorToken ? { visitorId } : {}),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.visitorId || !data.token) throw new Error(data.error || "session failed");
+      visitorId = data.visitorId;
+      visitorToken = data.token;
+      localStorage.setItem("csVisitor", visitorId);
+      localStorage.setItem("csVisitorToken", visitorToken);
+    }
     function render(messages) {
       log.innerHTML = (messages || []).map((m) => `<p class="msg ${m.role}">${escapeHtml(m.text)}</p>`).join("");
       log.scrollTop = log.scrollHeight;
@@ -41,7 +60,11 @@
       return String(s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
     }
     async function pull() {
-      const res = await fetch("/cs/livechat/messages?visitorId=" + encodeURIComponent(visitorId));
+      const res = await fetch("/cs/livechat/messages", { headers: authHeaders() });
+      if (res.status === 401) {
+        await ensureSession();
+        return pull();
+      }
       const data = await res.json();
       render(data.messages);
     }
@@ -52,13 +75,13 @@
       document.getElementById("text").value = "";
       await fetch("/cs/livechat/message", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ visitorId, text }),
       });
       await pull();
     };
-    pull();
-    setInterval(pull, 2500);
+    ensureSession().then(pull).catch(() => {});
+    setInterval(() => { pull().catch(() => {}); }, 2500);
   </script>
 </body>
 </html>

@@ -22,7 +22,7 @@ apply_https_domains "${CHATWIKI_DIR}"
 start_https_edge "${ROOT_DIR}"
 
 # Reload ChatWiki so domain/websocket settings take effect.
-"${DOCKER[@]}" restart chatwiki_go_core_service chatwiki_websocket chatwiki_go_push_service >/dev/null
+"${DOCKER[@]}" restart chatwiki_go_core_service chatwiki_plugin chatwiki_websocket chatwiki_go_push_service >/dev/null
 
 echo
 echo "HTTPS 反代已启动。"

@@ -5,13 +5,15 @@ const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
-const { spawnSync } = require("child_process");
+const { spawn } = require("child_process");
 
 const PORT = Number(process.env.CS_GATEWAY_PORT || 19090);
 const DATA_DIR = process.env.CS_DATA_DIR || path.join(__dirname, "../../data/cs-gateway");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const STORE_PATH = path.join(DATA_DIR, "store.json");
-const HANDOFF_RE = /(转人工|人工客服|人工|human agent|talk to (a )?human|\bagent\b)/i;
+const HANDOFF_RE = /(转人工|人工客服|找人工|human agent|talk to (a )?human|speak to (an? )?agent)/i;
+let storeLock = Promise.resolve();
+let imapBusy = false;
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = Number(process.env.CS_MAX_BODY_BYTES || 1024 * 1024);
 
@@ -52,7 +54,24 @@ function saveStore(store) {
   fs.renameSync(tmp, STORE_PATH);
 }
 
+function withStoreLock(fn) {
+  const run = storeLock.then(fn, fn);
+  storeLock = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
 function ensureDeskPassword(store) {
+  const fromEnv = process.env.CS_DESK_PASSWORD || "";
+  if (fromEnv) {
+    if (store.deskPassword !== fromEnv) {
+      store.deskPassword = fromEnv;
+      saveStore(store);
+    }
+    return fromEnv;
+  }
   if (store.deskPassword) return store.deskPassword;
   store.deskPassword = crypto.randomBytes(9).toString("base64url");
   saveStore(store);
@@ -172,8 +191,36 @@ function e164(phone) {
 }
 
 function openIdFor(channel, peer) {
-  const safe = String(peer).replace(/[^a-zA-Z0-9_-]/g, "");
-  return `${channel}_${safe}`.slice(0, 78);
+  const digest = crypto.createHash("sha256").update(String(peer)).digest("hex").slice(0, 32);
+  return `${channel}_${digest}`;
+}
+
+function runPython(script, payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("python3", [script], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`${path.basename(script)} timed out`));
+    }, timeoutMs);
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) reject(new Error((stderr || stdout || `${path.basename(script)} failed`).trim()));
+      else resolve(stdout);
+    });
+    child.stdin.end(JSON.stringify(payload));
+  });
 }
 
 async function chatwikiReply(openId, content) {
@@ -233,10 +280,10 @@ async function sendWhatsappTemplate(to, name, language, components) {
   return ycloudSend({ from, to: e164(to), type: "template", template });
 }
 
-function sendEmail(to, subject, text) {
-  const helper = path.join(__dirname, "smtp_send.py");
-  const result = spawnSync("python3", [helper], {
-    input: JSON.stringify({
+async function sendEmail(to, subject, text) {
+  await runPython(
+    path.join(__dirname, "smtp_send.py"),
+    {
       host: process.env.SMTP_HOST || "",
       port: Number(process.env.SMTP_PORT || 587),
       user: process.env.SMTP_USER || "",
@@ -246,37 +293,45 @@ function sendEmail(to, subject, text) {
       subject,
       text,
       starttls: process.env.SMTP_STARTTLS !== "0",
-    }),
-    encoding: "utf8",
-  });
-  if (result.status !== 0) {
-    throw new Error((result.stderr || result.stdout || "smtp failed").trim());
-  }
+    },
+    25000
+  );
 }
 
-function pollImapOnce() {
+async function pollImapOnce() {
   if (!process.env.IMAP_HOST) return [];
-  const helper = path.join(__dirname, "imap_poll.py");
-  const result = spawnSync("python3", [helper], {
-    input: JSON.stringify({
+  const stdout = await runPython(
+    path.join(__dirname, "imap_poll.py"),
+    {
       host: process.env.IMAP_HOST,
       port: Number(process.env.IMAP_PORT || 993),
       user: process.env.IMAP_USER || "",
       pass: process.env.IMAP_PASS || "",
       mailbox: process.env.IMAP_MAILBOX || "INBOX",
-    }),
-    encoding: "utf8",
-    timeout: 25000,
-  });
-  if (result.status !== 0) {
-    console.error("imap poll failed", (result.stderr || "").trim());
-    return [];
-  }
+    },
+    25000
+  );
   try {
-    return JSON.parse(result.stdout || "[]");
+    return JSON.parse(stdout || "[]");
   } catch {
     return [];
   }
+}
+
+async function markImapSeen(uids) {
+  if (!uids.length || !process.env.IMAP_HOST) return;
+  await runPython(
+    path.join(__dirname, "imap_poll.py"),
+    {
+      host: process.env.IMAP_HOST,
+      port: Number(process.env.IMAP_PORT || 993),
+      user: process.env.IMAP_USER || "",
+      pass: process.env.IMAP_PASS || "",
+      mailbox: process.env.IMAP_MAILBOX || "INBOX",
+      markSeen: uids,
+    },
+    25000
+  );
 }
 
 async function deliverAgentOrBot(store, conv, inboundText) {
@@ -288,6 +343,7 @@ async function deliverAgentOrBot(store, conv, inboundText) {
     await deliverOutbound(conv, notice);
     return;
   }
+  if (conv.status === "closed") conv.status = "bot";
   if (conv.status === "waiting" || conv.status === "manual") {
     return;
   }
@@ -312,11 +368,14 @@ async function deliverAgentOrBot(store, conv, inboundText) {
 
 async function deliverOutbound(conv, text) {
   if (conv.channel === "whatsapp") {
+    if (!windowOpen(conv)) {
+      throw new Error("24h window closed; send a template instead");
+    }
     await sendWhatsappText(conv.peer, text);
     return;
   }
   if (conv.channel === "email") {
-    sendEmail(conv.peer, conv.subject || "Re: support", text);
+    await sendEmail(conv.peer, conv.subject || "Re: support", text);
     return;
   }
 }
@@ -372,36 +431,38 @@ async function handleYcloud(req, res) {
     json(res, 400, { error: "invalid json" });
     return;
   }
-  const store = loadStore();
-  if (event.id && store.events[event.id]) {
-    json(res, 200, { ok: true, duplicate: true });
-    return;
-  }
-  if (event.id) store.events[event.id] = Date.now();
-
-  if (event.type === "whatsapp.inbound_message.received") {
-    const msg = event.whatsappInboundMessage || {};
-    const peer = e164(msg.from || "");
-    if (peer) {
-      const conv = getConv(store, "whatsapp", peer, { name: msg.customerProfile?.name || peer });
-      let text = "";
-      if (msg.type === "text") text = msg.text?.body || "";
-      else if (msg.type === "button") text = msg.button?.text || "[button]";
-      else if (msg.type === "interactive") {
-        text = msg.interactive?.button_reply?.title || msg.interactive?.list_reply?.title || "[interactive]";
-      } else text = `[${msg.type || "message"}]`;
-      conv.lastInboundAt = Date.now();
-      addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type });
-      saveStore(store);
-      try {
-        await deliverAgentOrBot(store, conv, text);
-      } catch (err) {
-        addMessage(conv, "system", `发送失败: ${err.message}`);
-      }
-      saveStore(store);
+  await withStoreLock(async () => {
+    const store = loadStore();
+    if (event.id && store.events[event.id]) {
+      json(res, 200, { ok: true, duplicate: true });
+      return;
     }
-  }
-  json(res, 200, { ok: true });
+    if (event.id) store.events[event.id] = Date.now();
+
+    if (event.type === "whatsapp.inbound_message.received") {
+      const msg = event.whatsappInboundMessage || {};
+      const peer = e164(msg.from || "");
+      if (peer) {
+        const conv = getConv(store, "whatsapp", peer, { name: msg.customerProfile?.name || peer });
+        let text = "";
+        if (msg.type === "text") text = msg.text?.body || "";
+        else if (msg.type === "button") text = msg.button?.text || "[button]";
+        else if (msg.type === "interactive") {
+          text = msg.interactive?.button_reply?.title || msg.interactive?.list_reply?.title || "[interactive]";
+        } else text = `[${msg.type || "message"}]`;
+        conv.lastInboundAt = Date.now();
+        addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type });
+        saveStore(store);
+        try {
+          await deliverAgentOrBot(store, conv, text);
+        } catch (err) {
+          addMessage(conv, "system", `发送失败: ${err.message}`);
+        }
+        saveStore(store);
+      }
+    }
+    json(res, 200, { ok: true });
+  });
 }
 
 async function handleEmailInbound(req, res) {
@@ -423,39 +484,49 @@ async function handleEmailInbound(req, res) {
     json(res, 400, { error: "valid from and text required" });
     return;
   }
-  const store = loadStore();
-  const conv = getConv(store, "email", from, { name: body.fromName || from });
-  conv.subject = subject.startsWith("Re:") ? subject : `Re: ${subject}`;
-  conv.lastInboundAt = Date.now();
-  addMessage(conv, "customer", text, { subject });
-  saveStore(store);
-  try {
-    await deliverAgentOrBot(store, conv, text);
-  } catch (err) {
-    addMessage(conv, "system", `发送失败: ${err.message}`);
-  }
-  saveStore(store);
-  json(res, 200, { ok: true });
-}
-
-async function ingestEmailMessages(items) {
-  if (!items.length) return;
-  const store = loadStore();
-  for (const item of items) {
-    const from = String(item.from || "").trim().toLowerCase();
-    const text = String(item.text || "").trim();
-    if (!from || !text) continue;
-    const conv = getConv(store, "email", from, { name: item.name || from });
-    conv.subject = item.subject ? (String(item.subject).startsWith("Re:") ? item.subject : `Re: ${item.subject}`) : "Re: support";
+  await withStoreLock(async () => {
+    const store = loadStore();
+    const conv = getConv(store, "email", from, { name: body.fromName || from });
+    conv.subject = subject.startsWith("Re:") ? subject : `Re: ${subject}`;
     conv.lastInboundAt = Date.now();
-    addMessage(conv, "customer", text, { subject: item.subject || "" });
+    addMessage(conv, "customer", text, { subject });
+    saveStore(store);
     try {
       await deliverAgentOrBot(store, conv, text);
     } catch (err) {
       addMessage(conv, "system", `发送失败: ${err.message}`);
     }
-  }
-  saveStore(store);
+    saveStore(store);
+    json(res, 200, { ok: true });
+  });
+}
+
+async function ingestEmailMessages(items) {
+  if (!items.length) return [];
+  const seen = [];
+  await withStoreLock(async () => {
+    const store = loadStore();
+    for (const item of items) {
+      const from = String(item.from || "").trim().toLowerCase();
+      const text = String(item.text || "").trim();
+      if (!from || !text) {
+        if (item.uid) seen.push(item.uid);
+        continue;
+      }
+      const conv = getConv(store, "email", from, { name: item.name || from });
+      conv.subject = item.subject ? (String(item.subject).startsWith("Re:") ? item.subject : `Re: ${item.subject}`) : "Re: support";
+      conv.lastInboundAt = Date.now();
+      addMessage(conv, "customer", text, { subject: item.subject || "" });
+      try {
+        await deliverAgentOrBot(store, conv, text);
+      } catch (err) {
+        addMessage(conv, "system", `发送失败: ${err.message}`);
+      }
+      if (item.uid) seen.push(item.uid);
+    }
+    saveStore(store);
+  });
+  return seen;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -497,24 +568,28 @@ const server = http.createServer(async (req, res) => {
         json(res, 400, { error: "visitorId and text required" });
         return;
       }
-      const conv = getConv(store, "livechat", peer, { name: body.name || peer });
-      conv.lastInboundAt = Date.now();
-      addMessage(conv, "customer", text);
-      const before = conv.messages.length;
-      if (HANDOFF_RE.test(text)) {
-        conv.status = "waiting";
-        addMessage(conv, "system", process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。");
-      } else if (conv.status === "bot") {
-        const reply = await chatwikiReply(openIdFor("livechat", peer), text);
-        if (reply.switched || !reply.ok || !reply.answer) {
+      await withStoreLock(async () => {
+        const locked = loadStore();
+        const conv = getConv(locked, "livechat", peer, { name: body.name || peer });
+        if (conv.status === "closed") conv.status = "bot";
+        conv.lastInboundAt = Date.now();
+        addMessage(conv, "customer", text);
+        const before = conv.messages.length;
+        if (HANDOFF_RE.test(text)) {
           conv.status = "waiting";
-          addMessage(conv, "system", reply.answer || process.env.CS_BOT_FALLBACK || "机器人暂时无法回复，已转人工，请稍候。");
-        } else {
-          addMessage(conv, "bot", reply.answer);
+          addMessage(conv, "system", process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。");
+        } else if (conv.status === "bot") {
+          const reply = await chatwikiReply(openIdFor("livechat", peer), text);
+          if (reply.switched || !reply.ok || !reply.answer) {
+            conv.status = "waiting";
+            addMessage(conv, "system", reply.answer || process.env.CS_BOT_FALLBACK || "机器人暂时无法回复，已转人工，请稍候。");
+          } else {
+            addMessage(conv, "bot", reply.answer);
+          }
         }
-      }
-      saveStore(store);
-      json(res, 200, { ok: true, status: conv.status, messages: conv.messages.slice(before - 1) });
+        saveStore(locked);
+        json(res, 200, { ok: true, status: conv.status, messages: conv.messages.slice(before - 1) });
+      });
       return;
     }
     if (req.method === "GET" && url.pathname === "/cs/livechat/messages") {
@@ -552,17 +627,24 @@ const server = http.createServer(async (req, res) => {
           json(res, 400, { error: "id and text required" });
           return;
         }
-        conv.status = "manual";
-        addMessage(conv, "agent", text);
-        try {
-          if (conv.channel !== "livechat") await deliverOutbound(conv, text);
-        } catch (err) {
-          json(res, 502, { error: err.message });
-          saveStore(store);
-          return;
-        }
-        saveStore(store);
-        json(res, 200, { ok: true, conversation: conv });
+        await withStoreLock(async () => {
+          const locked = loadStore();
+          const current = locked.conversations[body.id];
+          if (!current) {
+            json(res, 404, { error: "not found" });
+            return;
+          }
+          try {
+            if (current.channel !== "livechat") await deliverOutbound(current, text);
+          } catch (err) {
+            json(res, 502, { error: err.message });
+            return;
+          }
+          current.status = "manual";
+          addMessage(current, "agent", text);
+          saveStore(locked);
+          json(res, 200, { ok: true, conversation: current });
+        });
         return;
       }
       if (req.method === "POST" && url.pathname === "/cs/api/status") {
@@ -572,10 +654,18 @@ const server = http.createServer(async (req, res) => {
           json(res, 400, { error: "invalid status" });
           return;
         }
-        conv.status = body.status;
-        conv.updatedAt = nowIso();
-        saveStore(store);
-        json(res, 200, { ok: true });
+        await withStoreLock(async () => {
+          const locked = loadStore();
+          const current = locked.conversations[body.id];
+          if (!current) {
+            json(res, 404, { error: "not found" });
+            return;
+          }
+          current.status = body.status;
+          current.updatedAt = nowIso();
+          saveStore(locked);
+          json(res, 200, { ok: true });
+        });
         return;
       }
       if (req.method === "POST" && url.pathname === "/cs/api/outbound") {
@@ -586,30 +676,33 @@ const server = http.createServer(async (req, res) => {
           json(res, 400, { error: "to required" });
           return;
         }
-        const conv = getConv(store, "whatsapp", to);
-        try {
-          if (body.template) {
-            await sendWhatsappTemplate(to, body.template, body.language, body.components);
-            addMessage(conv, "agent", `[template:${body.template}]`);
-          } else {
-            if (!text) {
-              json(res, 400, { error: "text required" });
-              return;
+        await withStoreLock(async () => {
+          const locked = loadStore();
+          const conv = getConv(locked, "whatsapp", to);
+          try {
+            if (body.template) {
+              await sendWhatsappTemplate(to, body.template, body.language, body.components);
+              addMessage(conv, "agent", `[template:${body.template}]`);
+            } else {
+              if (!text) {
+                json(res, 400, { error: "text required" });
+                return;
+              }
+              if (!windowOpen(conv) && !body.force) {
+                json(res, 409, { error: "24h window closed; send a template instead" });
+                return;
+              }
+              await sendWhatsappText(to, text);
+              addMessage(conv, "agent", text);
             }
-            if (!windowOpen(conv) && !body.force) {
-              json(res, 409, { error: "24h window closed; send a template instead" });
-              return;
-            }
-            await sendWhatsappText(to, text);
-            addMessage(conv, "agent", text);
+          } catch (err) {
+            json(res, 502, { error: err.message });
+            return;
           }
-        } catch (err) {
-          json(res, 502, { error: err.message });
-          return;
-        }
-        conv.status = "manual";
-        saveStore(store);
-        json(res, 200, { ok: true });
+          conv.status = "manual";
+          saveStore(locked);
+          json(res, 200, { ok: true });
+        });
         return;
       }
     }
@@ -629,6 +722,14 @@ server.listen(PORT, "127.0.0.1", () => {
 
 if (process.env.IMAP_HOST) {
   setInterval(() => {
-    Promise.resolve(pollImapOnce()).then(ingestEmailMessages).catch((err) => console.error(err));
+    if (imapBusy) return;
+    imapBusy = true;
+    pollImapOnce()
+      .then(ingestEmailMessages)
+      .then((uids) => markImapSeen(uids || []))
+      .catch((err) => console.error(err))
+      .finally(() => {
+        imapBusy = false;
+      });
   }, Number(process.env.IMAP_POLL_MS || 30000));
 }

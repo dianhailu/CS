@@ -12,12 +12,12 @@ https_public_host() {
     return 0
   fi
   local cache="${HTTPS_HOST_CACHE:-}"
-  if [[ -n "$cache" && -f "$cache" ]]; then
+  local ip
+  ip="$(curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+  if [[ -z "$ip" && -n "$cache" && -f "$cache" ]]; then
     cat "$cache"
     return 0
   fi
-  local ip
-  ip="$(curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null || true)"
   if [[ -z "$ip" ]]; then
     ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
   fi
@@ -34,7 +34,8 @@ ensure_internal_cert() {
   local host="$2"
   local cert_dir="${root}/data/caddy/certs"
   mkdir -p "$cert_dir"
-  if [[ -f "${cert_dir}/cert.pem" && -f "${cert_dir}/key.pem" ]]; then
+  if [[ -f "${cert_dir}/cert.pem" && -f "${cert_dir}/key.pem" ]] \
+    && openssl x509 -in "${cert_dir}/cert.pem" -noout -text 2>/dev/null | grep -Fq "$host"; then
     return 0
   fi
   local san="DNS:localhost,IP:127.0.0.1"
@@ -187,7 +188,7 @@ start_https_edge() {
   local root="$1"
   local docker_bin=("${DOCKER[@]:-docker}")
   render_caddyfile "$root" >/dev/null
-  "${docker_bin[@]}" compose -f "${root}/deploy/docker-compose.edge.yml" up -d caddy
+  "${docker_bin[@]}" compose -f "${root}/deploy/docker-compose.edge.yml" up -d --force-recreate caddy
 }
 
 stop_https_edge() {

@@ -105,7 +105,7 @@ for k,v in vals.items():
 open(env_path,"w",encoding="utf-8").write("\n".join(out)+"\n")
 PY
 
-"${DOCKER[@]}" compose -f "${ROOT_DIR}/deploy/docker-compose.edge.yml" up -d cs_gateway
+"${DOCKER[@]}" compose -f "${ROOT_DIR}/deploy/docker-compose.edge.yml" up -d --force-recreate cs_gateway
 
 echo
 echo "通道网关已启动: http://127.0.0.1:19090/cs/health"

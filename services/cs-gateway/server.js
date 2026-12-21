@@ -63,6 +63,30 @@ function withStoreLock(fn) {
   return run;
 }
 
+const convChains = new Map();
+
+function withConversation(id, fn) {
+  const prev = convChains.get(id) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  convChains.set(
+    id,
+    run.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return run;
+}
+
+async function updateStore(mutator) {
+  return withStoreLock(() => {
+    const store = loadStore();
+    const result = mutator(store);
+    saveStore(store);
+    return result;
+  });
+}
+
 function ensureDeskPassword(store) {
   const fromEnv = process.env.CS_DESK_PASSWORD || "";
   if (fromEnv) {
@@ -236,6 +260,7 @@ async function chatwikiReply(openId, content) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ open_id: openId, content, stream: false }),
+    signal: AbortSignal.timeout(30000),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || data.res !== 0) {
@@ -253,6 +278,7 @@ async function ycloudSend(payload) {
     method: "POST",
     headers: { "X-API-Key": key, "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(20000),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -334,36 +360,65 @@ async function markImapSeen(uids) {
   );
 }
 
-async function deliverAgentOrBot(store, conv, inboundText) {
+async function deliverAgentOrBot(convId, inboundText) {
+  const snap = await updateStore((store) => {
+    const conv = store.conversations[convId];
+    if (!conv) return null;
+    if (conv.status === "closed") conv.status = "bot";
+    return {
+      id: conv.id,
+      channel: conv.channel,
+      peer: conv.peer,
+      status: conv.status,
+      subject: conv.subject || "",
+      lastInboundAt: conv.lastInboundAt,
+    };
+  });
+  if (!snap) return;
   const wantsHuman = HANDOFF_RE.test(inboundText || "");
   if (wantsHuman) {
-    conv.status = "waiting";
     const notice = process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。";
-    addMessage(conv, "system", notice);
-    await deliverOutbound(conv, notice);
+    await updateStore((store) => {
+      const conv = store.conversations[convId];
+      if (!conv) return;
+      conv.status = "waiting";
+      addMessage(conv, "system", notice);
+    });
+    await deliverOutbound(snap, notice);
     return;
   }
-  if (conv.status === "closed") conv.status = "bot";
-  if (conv.status === "waiting" || conv.status === "manual") {
+  if (snap.status === "waiting" || snap.status === "manual") {
     return;
   }
-  const reply = await chatwikiReply(openIdFor(conv.channel, conv.peer), inboundText);
+  const reply = await chatwikiReply(openIdFor(snap.channel, snap.peer), inboundText);
   if (reply.switched) {
-    conv.status = "waiting";
     const notice = reply.answer || process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。";
-    addMessage(conv, "bot", notice);
-    await deliverOutbound(conv, notice);
+    await updateStore((store) => {
+      const conv = store.conversations[convId];
+      if (!conv) return;
+      conv.status = "waiting";
+      addMessage(conv, "bot", notice);
+    });
+    await deliverOutbound(snap, notice);
     return;
   }
   if (reply.ok && reply.answer) {
-    addMessage(conv, "bot", reply.answer);
-    await deliverOutbound(conv, reply.answer);
+    await updateStore((store) => {
+      const conv = store.conversations[convId];
+      if (!conv) return;
+      addMessage(conv, "bot", reply.answer);
+    });
+    await deliverOutbound(snap, reply.answer);
     return;
   }
-  conv.status = "waiting";
   const fallback = process.env.CS_BOT_FALLBACK || "机器人暂时无法回复，已转人工，请稍候。";
-  addMessage(conv, "system", fallback, { error: reply.error || "empty answer" });
-  await deliverOutbound(conv, fallback);
+  await updateStore((store) => {
+    const conv = store.conversations[convId];
+    if (!conv) return;
+    conv.status = "waiting";
+    addMessage(conv, "system", fallback, { error: reply.error || "empty answer" });
+  });
+  await deliverOutbound(snap, fallback);
 }
 
 async function deliverOutbound(conv, text) {
@@ -431,38 +486,45 @@ async function handleYcloud(req, res) {
     json(res, 400, { error: "invalid json" });
     return;
   }
-  await withStoreLock(async () => {
-    const store = loadStore();
-    if (event.id && store.events[event.id]) {
-      json(res, 200, { ok: true, duplicate: true });
-      return;
-    }
+  const duplicate = await updateStore((store) => {
+    if (event.id && store.events[event.id]) return true;
     if (event.id) store.events[event.id] = Date.now();
+    return false;
+  });
+  if (duplicate) {
+    json(res, 200, { ok: true, duplicate: true });
+    return;
+  }
 
-    if (event.type === "whatsapp.inbound_message.received") {
-      const msg = event.whatsappInboundMessage || {};
-      const peer = e164(msg.from || "");
-      if (peer) {
-        const conv = getConv(store, "whatsapp", peer, { name: msg.customerProfile?.name || peer });
+  if (event.type === "whatsapp.inbound_message.received") {
+    const msg = event.whatsappInboundMessage || {};
+    const peer = e164(msg.from || "");
+    if (peer) {
+      const id = convId("whatsapp", peer);
+      await withConversation(id, async () => {
         let text = "";
         if (msg.type === "text") text = msg.text?.body || "";
         else if (msg.type === "button") text = msg.button?.text || "[button]";
         else if (msg.type === "interactive") {
           text = msg.interactive?.button_reply?.title || msg.interactive?.list_reply?.title || "[interactive]";
         } else text = `[${msg.type || "message"}]`;
-        conv.lastInboundAt = Date.now();
-        addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type });
-        saveStore(store);
+        await updateStore((store) => {
+          const conv = getConv(store, "whatsapp", peer, { name: msg.customerProfile?.name || peer });
+          conv.lastInboundAt = Date.now();
+          addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type });
+        });
         try {
-          await deliverAgentOrBot(store, conv, text);
+          await deliverAgentOrBot(id, text);
         } catch (err) {
-          addMessage(conv, "system", `发送失败: ${err.message}`);
+          await updateStore((store) => {
+            const conv = store.conversations[id];
+            if (conv) addMessage(conv, "system", `发送失败: ${err.message}`);
+          });
         }
-        saveStore(store);
-      }
+      });
     }
-    json(res, 200, { ok: true });
-  });
+  }
+  json(res, 200, { ok: true });
 }
 
 async function handleEmailInbound(req, res) {
@@ -484,48 +546,55 @@ async function handleEmailInbound(req, res) {
     json(res, 400, { error: "valid from and text required" });
     return;
   }
-  await withStoreLock(async () => {
-    const store = loadStore();
-    const conv = getConv(store, "email", from, { name: body.fromName || from });
-    conv.subject = subject.startsWith("Re:") ? subject : `Re: ${subject}`;
-    conv.lastInboundAt = Date.now();
-    addMessage(conv, "customer", text, { subject });
-    saveStore(store);
+  const id = convId("email", from);
+  await withConversation(id, async () => {
+    await updateStore((store) => {
+      const conv = getConv(store, "email", from, { name: body.fromName || from });
+      conv.subject = subject.startsWith("Re:") ? subject : `Re: ${subject}`;
+      conv.lastInboundAt = Date.now();
+      addMessage(conv, "customer", text, { subject });
+    });
     try {
-      await deliverAgentOrBot(store, conv, text);
+      await deliverAgentOrBot(id, text);
     } catch (err) {
-      addMessage(conv, "system", `发送失败: ${err.message}`);
+      await updateStore((store) => {
+        const conv = store.conversations[id];
+        if (conv) addMessage(conv, "system", `发送失败: ${err.message}`);
+      });
     }
-    saveStore(store);
-    json(res, 200, { ok: true });
   });
+  json(res, 200, { ok: true });
 }
 
 async function ingestEmailMessages(items) {
   if (!items.length) return [];
   const seen = [];
-  await withStoreLock(async () => {
-    const store = loadStore();
-    for (const item of items) {
-      const from = String(item.from || "").trim().toLowerCase();
-      const text = String(item.text || "").trim();
-      if (!from || !text) {
-        if (item.uid) seen.push(item.uid);
-        continue;
-      }
-      const conv = getConv(store, "email", from, { name: item.name || from });
-      conv.subject = item.subject ? (String(item.subject).startsWith("Re:") ? item.subject : `Re: ${item.subject}`) : "Re: support";
-      conv.lastInboundAt = Date.now();
-      addMessage(conv, "customer", text, { subject: item.subject || "" });
-      try {
-        await deliverAgentOrBot(store, conv, text);
-      } catch (err) {
-        addMessage(conv, "system", `发送失败: ${err.message}`);
-      }
+  for (const item of items) {
+    const from = String(item.from || "").trim().toLowerCase();
+    const text = String(item.text || "").trim();
+    if (!from || !text) {
       if (item.uid) seen.push(item.uid);
+      continue;
     }
-    saveStore(store);
-  });
+    const id = convId("email", from);
+    await withConversation(id, async () => {
+      await updateStore((store) => {
+        const conv = getConv(store, "email", from, { name: item.name || from });
+        conv.subject = item.subject ? (String(item.subject).startsWith("Re:") ? item.subject : `Re: ${item.subject}`) : "Re: support";
+        conv.lastInboundAt = Date.now();
+        addMessage(conv, "customer", text, { subject: item.subject || "" });
+      });
+      try {
+        await deliverAgentOrBot(id, text);
+      } catch (err) {
+        await updateStore((store) => {
+          const conv = store.conversations[id];
+          if (conv) addMessage(conv, "system", `发送失败: ${err.message}`);
+        });
+      }
+    });
+    if (item.uid) seen.push(item.uid);
+  }
   return seen;
 }
 
@@ -568,27 +637,37 @@ const server = http.createServer(async (req, res) => {
         json(res, 400, { error: "visitorId and text required" });
         return;
       }
-      await withStoreLock(async () => {
-        const locked = loadStore();
-        const conv = getConv(locked, "livechat", peer, { name: body.name || peer });
-        if (conv.status === "closed") conv.status = "bot";
-        conv.lastInboundAt = Date.now();
-        addMessage(conv, "customer", text);
-        const before = conv.messages.length;
+      const id = convId("livechat", peer);
+      await withConversation(id, async () => {
+        const started = await updateStore((store) => {
+          const conv = getConv(store, "livechat", peer, { name: body.name || peer });
+          if (conv.status === "closed") conv.status = "bot";
+          conv.lastInboundAt = Date.now();
+          addMessage(conv, "customer", text);
+          return { status: conv.status, before: conv.messages.length };
+        });
         if (HANDOFF_RE.test(text)) {
-          conv.status = "waiting";
-          addMessage(conv, "system", process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。");
-        } else if (conv.status === "bot") {
-          const reply = await chatwikiReply(openIdFor("livechat", peer), text);
-          if (reply.switched || !reply.ok || !reply.answer) {
+          await updateStore((store) => {
+            const conv = store.conversations[id];
+            if (!conv) return;
             conv.status = "waiting";
-            addMessage(conv, "system", reply.answer || process.env.CS_BOT_FALLBACK || "机器人暂时无法回复，已转人工，请稍候。");
-          } else {
-            addMessage(conv, "bot", reply.answer);
-          }
+            addMessage(conv, "system", process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。");
+          });
+        } else if (started.status === "bot") {
+          const reply = await chatwikiReply(openIdFor("livechat", peer), text);
+          await updateStore((store) => {
+            const conv = store.conversations[id];
+            if (!conv) return;
+            if (reply.switched || !reply.ok || !reply.answer) {
+              conv.status = "waiting";
+              addMessage(conv, "system", reply.answer || process.env.CS_BOT_FALLBACK || "机器人暂时无法回复，已转人工，请稍候。");
+            } else {
+              addMessage(conv, "bot", reply.answer);
+            }
+          });
         }
-        saveStore(locked);
-        json(res, 200, { ok: true, status: conv.status, messages: conv.messages.slice(before - 1) });
+        const conv = loadStore().conversations[id];
+        json(res, 200, { ok: true, status: conv.status, messages: conv.messages.slice(started.before - 1) });
       });
       return;
     }
@@ -627,9 +706,8 @@ const server = http.createServer(async (req, res) => {
           json(res, 400, { error: "id and text required" });
           return;
         }
-        await withStoreLock(async () => {
-          const locked = loadStore();
-          const current = locked.conversations[body.id];
+        await withConversation(body.id, async () => {
+          const current = loadStore().conversations[body.id];
           if (!current) {
             json(res, 404, { error: "not found" });
             return;
@@ -640,10 +718,14 @@ const server = http.createServer(async (req, res) => {
             json(res, 502, { error: err.message });
             return;
           }
-          current.status = "manual";
-          addMessage(current, "agent", text);
-          saveStore(locked);
-          json(res, 200, { ok: true, conversation: current });
+          const saved = await updateStore((store) => {
+            const conv = store.conversations[body.id];
+            if (!conv) return null;
+            conv.status = "manual";
+            addMessage(conv, "agent", text);
+            return conv;
+          });
+          json(res, 200, { ok: true, conversation: saved });
         });
         return;
       }
@@ -654,17 +736,15 @@ const server = http.createServer(async (req, res) => {
           json(res, 400, { error: "invalid status" });
           return;
         }
-        await withStoreLock(async () => {
-          const locked = loadStore();
-          const current = locked.conversations[body.id];
-          if (!current) {
-            json(res, 404, { error: "not found" });
-            return;
-          }
+        await updateStore((store) => {
+          const current = store.conversations[body.id];
+          if (!current) return false;
           current.status = body.status;
           current.updatedAt = nowIso();
-          saveStore(locked);
-          json(res, 200, { ok: true });
+          return true;
+        }).then((ok) => {
+          if (!ok) json(res, 404, { error: "not found" });
+          else json(res, 200, { ok: true });
         });
         return;
       }
@@ -676,13 +756,17 @@ const server = http.createServer(async (req, res) => {
           json(res, 400, { error: "to required" });
           return;
         }
-        await withStoreLock(async () => {
-          const locked = loadStore();
-          const conv = getConv(locked, "whatsapp", to);
+        const id = convId("whatsapp", to);
+        await withConversation(id, async () => {
+          const conv = await updateStore((store) => getConv(store, "whatsapp", to));
           try {
             if (body.template) {
               await sendWhatsappTemplate(to, body.template, body.language, body.components);
-              addMessage(conv, "agent", `[template:${body.template}]`);
+              await updateStore((store) => {
+                const current = getConv(store, "whatsapp", to);
+                addMessage(current, "agent", `[template:${body.template}]`);
+                current.status = "manual";
+              });
             } else {
               if (!text) {
                 json(res, 400, { error: "text required" });
@@ -693,14 +777,16 @@ const server = http.createServer(async (req, res) => {
                 return;
               }
               await sendWhatsappText(to, text);
-              addMessage(conv, "agent", text);
+              await updateStore((store) => {
+                const current = getConv(store, "whatsapp", to);
+                addMessage(current, "agent", text);
+                current.status = "manual";
+              });
             }
           } catch (err) {
             json(res, 502, { error: err.message });
             return;
           }
-          conv.status = "manual";
-          saveStore(locked);
           json(res, 200, { ok: true });
         });
         return;

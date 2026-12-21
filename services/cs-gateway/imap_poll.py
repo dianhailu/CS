@@ -17,7 +17,7 @@ client.select(cfg.get("mailbox") or "INBOX")
 mark_seen = cfg.get("markSeen") or []
 if mark_seen:
     for uid in mark_seen:
-        client.store(str(uid).encode(), "+FLAGS", "\\Seen")
+        client.uid("STORE", str(uid), "+FLAGS", "(\\Seen)")
     client.logout()
     json.dump({"ok": True}, sys.stdout)
     raise SystemExit(0)
@@ -61,17 +61,25 @@ def extract_text(msg):
     return ""
 
 
-typ, data = client.search(None, "UNSEEN")
+def message_bytes(msg_data):
+    for item in msg_data or []:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            return item[1]
+    return b""
+
+
+typ, data = client.uid("SEARCH", None, "UNSEEN")
 out = []
 if typ == "OK":
-    for num in data[0].split():
-        typ, msg_data = client.fetch(num, "(RFC822)")
-        if typ != "OK":
+    for uid in (data[0] or b"").split():
+        typ, msg_data = client.uid("FETCH", uid, "(RFC822)")
+        raw = message_bytes(msg_data)
+        if typ != "OK" or not raw:
             continue
-        msg = email.message_from_bytes(msg_data[0][1])
+        msg = email.message_from_bytes(raw)
         out.append(
             {
-                "uid": num.decode() if isinstance(num, bytes) else str(num),
+                "uid": uid.decode() if isinstance(uid, bytes) else str(uid),
                 "from": email.utils.parseaddr(msg.get("From") or "")[1],
                 "subject": decode_subject(msg.get("Subject") or ""),
                 "text": extract_text(msg),

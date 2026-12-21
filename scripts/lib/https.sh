@@ -3,19 +3,26 @@
 # Default TLS is Caddy internal (self-signed). Set CHATWIKI_DOMAIN for ACME.
 
 https_public_host() {
+  if [[ -n "${HTTPS_RESOLVED_HOST:-}" ]]; then
+    printf '%s\n' "$HTTPS_RESOLVED_HOST"
+    return 0
+  fi
   if [[ -n "${CHATWIKI_PUBLIC_HOST:-}" ]]; then
-    printf '%s\n' "$CHATWIKI_PUBLIC_HOST"
+    HTTPS_RESOLVED_HOST="$CHATWIKI_PUBLIC_HOST"
+    printf '%s\n' "$HTTPS_RESOLVED_HOST"
     return 0
   fi
   if [[ -n "${CHATWIKI_DOMAIN:-}" ]]; then
-    printf '%s\n' "$CHATWIKI_DOMAIN"
+    HTTPS_RESOLVED_HOST="$CHATWIKI_DOMAIN"
+    printf '%s\n' "$HTTPS_RESOLVED_HOST"
     return 0
   fi
   local cache="${HTTPS_HOST_CACHE:-}"
   local ip
   ip="$(curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null || true)"
   if [[ -z "$ip" && -n "$cache" && -f "$cache" ]]; then
-    cat "$cache"
+    HTTPS_RESOLVED_HOST="$(cat "$cache")"
+    printf '%s\n' "$HTTPS_RESOLVED_HOST"
     return 0
   fi
   if [[ -z "$ip" ]]; then
@@ -26,7 +33,8 @@ https_public_host() {
     mkdir -p "$(dirname "$cache")"
     printf '%s\n' "$ip" >"$cache"
   fi
-  printf '%s\n' "$ip"
+  HTTPS_RESOLVED_HOST="$ip"
+  printf '%s\n' "$HTTPS_RESOLVED_HOST"
 }
 
 ensure_internal_cert() {
@@ -34,9 +42,16 @@ ensure_internal_cert() {
   local host="$2"
   local cert_dir="${root}/data/caddy/certs"
   mkdir -p "$cert_dir"
-  if [[ -f "${cert_dir}/cert.pem" && -f "${cert_dir}/key.pem" ]] \
-    && openssl x509 -in "${cert_dir}/cert.pem" -noout -text 2>/dev/null | grep -Fq "$host"; then
-    return 0
+  if [[ -f "${cert_dir}/cert.pem" && -f "${cert_dir}/key.pem" ]]; then
+    local sans
+    sans="$(openssl x509 -in "${cert_dir}/cert.pem" -noout -ext subjectAltName 2>/dev/null || true)"
+    if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      if printf '%s\n' "$sans" | grep -Eq "(^|[,[:space:]])IP Address:${host}([,[:space:]]|$)"; then
+        return 0
+      fi
+    elif printf '%s\n' "$sans" | grep -Eq "(^|[,[:space:]])DNS:${host}([,[:space:]]|$)"; then
+      return 0
+    fi
   fi
   local san="DNS:localhost,IP:127.0.0.1"
   if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -84,13 +99,16 @@ render_caddyfile() {
 
 ${admin} {
 ${tls_block}	encode gzip
-	request_body {
-		max_size 1MB
-	}
 	handle /cs* {
+		request_body {
+			max_size 1MB
+		}
 		reverse_proxy 127.0.0.1:${CS_GATEWAY_PORT:-19090}
 	}
 	handle {
+		request_body {
+			max_size 200MB
+		}
 		reverse_proxy 127.0.0.1:${CHAT_SERVICE_PORT:-18080}
 	}
 }

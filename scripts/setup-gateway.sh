@@ -11,8 +11,10 @@ mkdir -p "${ROOT_DIR}/data/cs-gateway"
 
 ENV_FILE="${ROOT_DIR}/.env.cs"
 if [[ ! -f "$ENV_FILE" ]]; then
+  umask 077
   cp "${ROOT_DIR}/.env.cs.example" "$ENV_FILE"
 fi
+chmod 600 "$ENV_FILE"
 if ! grep -q '^EMAIL_WEBHOOK_SECRET=.\+' "$ENV_FILE"; then
   secret="$(openssl rand -hex 24)"
   if grep -q '^EMAIL_WEBHOOK_SECRET=' "$ENV_FILE"; then
@@ -20,8 +22,10 @@ if ! grep -q '^EMAIL_WEBHOOK_SECRET=.\+' "$ENV_FILE"; then
   else
     printf '\nEMAIL_WEBHOOK_SECRET=%s\n' "$secret" >>"$ENV_FILE"
   fi
+  chmod 600 "$ENV_FILE"
   umask 077
   printf '%s\n' "$secret" >"${ROOT_DIR}/data/cs-gateway/email-webhook-secret.txt"
+  chmod 600 "${ROOT_DIR}/data/cs-gateway/email-webhook-secret.txt"
 fi
 
 python3 - "$ENV_FILE" <<'PY'
@@ -103,6 +107,7 @@ for k,v in vals.items():
     if k not in seen:
         out.append(f"{k}={v}")
 open(env_path,"w",encoding="utf-8").write("\n".join(out)+"\n")
+os.chmod(env_path, 0o600)
 PY
 
 "${DOCKER[@]}" compose -f "${ROOT_DIR}/deploy/docker-compose.edge.yml" up -d --force-recreate cs_gateway

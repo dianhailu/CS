@@ -37,19 +37,32 @@ https_public_host() {
   printf '%s\n' "$HTTPS_RESOLVED_HOST"
 }
 
+regex_escape() {
+  local s="$1" out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      .|\\|\*|\[|\]|\^|\$|\(|\)|\+|\?|\{|\}|\|) out+="\\$c" ;;
+      *) out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 ensure_internal_cert() {
   local root="$1"
   local host="$2"
   local cert_dir="${root}/data/caddy/certs"
   mkdir -p "$cert_dir"
   if [[ -f "${cert_dir}/cert.pem" && -f "${cert_dir}/key.pem" ]]; then
-    local sans
+    local sans escaped
     sans="$(openssl x509 -in "${cert_dir}/cert.pem" -noout -ext subjectAltName 2>/dev/null || true)"
+    escaped="$(regex_escape "$host")"
     if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      if printf '%s\n' "$sans" | grep -Eq "(^|[,[:space:]])IP Address:${host}([,[:space:]]|$)"; then
+      if printf '%s\n' "$sans" | grep -Eq "(^|[,[:space:]])IP Address:${escaped}([,[:space:]]|$)"; then
         return 0
       fi
-    elif printf '%s\n' "$sans" | grep -Eq "(^|[,[:space:]])DNS:${host}([,[:space:]]|$)"; then
+    elif printf '%s\n' "$sans" | grep -Eq "(^|[,[:space:]])DNS:${escaped}([,[:space:]]|$)"; then
       return 0
     fi
   fi

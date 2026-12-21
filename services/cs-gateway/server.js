@@ -64,6 +64,7 @@ function withStoreLock(fn) {
 }
 
 const convChains = new Map();
+const pendingYcloudEvents = new Set();
 
 function withConversation(id, fn) {
   const prev = convChains.get(id) || Promise.resolve();
@@ -253,22 +254,46 @@ async function chatwikiReply(openId, content) {
   if (!token) {
     return { ok: false, answer: "", error: "CHATWIKI_API_KEY is not set" };
   }
-  const resp = await fetch(`${base.replace(/\/$/, "")}/open/chatMessage`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ open_id: openId, content, stream: false }),
-    signal: AbortSignal.timeout(30000),
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || data.res !== 0) {
-    return { ok: false, answer: "", error: data.msg || `chatwiki http ${resp.status}`, raw: data };
+  try {
+    const resp = await fetch(`${base.replace(/\/$/, "")}/open/chatMessage`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ open_id: openId, content, stream: false }),
+      signal: AbortSignal.timeout(30000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.res !== 0) {
+      return { ok: false, answer: "", error: data.msg || `chatwiki http ${resp.status}`, raw: data };
+    }
+    const answer = data.data?.answer || "";
+    const switched = Boolean(data.data?.is_switch_manual);
+    return { ok: true, answer, switched, raw: data };
+  } catch (err) {
+    const timedOut = err && (err.name === "TimeoutError" || err.name === "AbortError");
+    return { ok: false, answer: "", error: timedOut ? "chatwiki timeout" : err.message || "chatwiki request failed" };
   }
-  const answer = data.data?.answer || "";
-  const switched = Boolean(data.data?.is_switch_manual);
-  return { ok: true, answer, switched, raw: data };
+}
+
+function conversationStatus(id) {
+  return loadStore().conversations[id]?.status || "";
+}
+
+async function commitIfBot(convId, mutator) {
+  return updateStore((store) => {
+    const conv = store.conversations[convId];
+    if (!conv || conv.status !== "bot") return false;
+    mutator(conv);
+    return true;
+  });
+}
+
+async function deliverIfOpen(snap, text) {
+  const status = conversationStatus(snap.id);
+  if (status === "manual" || status === "closed") return;
+  await deliverOutbound(snap, text);
 }
 
 async function ycloudSend(payload) {
@@ -393,32 +418,29 @@ async function deliverAgentOrBot(convId, inboundText) {
   const reply = await chatwikiReply(openIdFor(snap.channel, snap.peer), inboundText);
   if (reply.switched) {
     const notice = reply.answer || process.env.CS_HANDOFF_NOTICE || "已为您转接人工客服，请稍候。";
-    await updateStore((store) => {
-      const conv = store.conversations[convId];
-      if (!conv) return;
+    const applied = await commitIfBot(convId, (conv) => {
       conv.status = "waiting";
       addMessage(conv, "bot", notice);
     });
-    await deliverOutbound(snap, notice);
+    if (!applied) return;
+    await deliverIfOpen(snap, notice);
     return;
   }
   if (reply.ok && reply.answer) {
-    await updateStore((store) => {
-      const conv = store.conversations[convId];
-      if (!conv) return;
+    const applied = await commitIfBot(convId, (conv) => {
       addMessage(conv, "bot", reply.answer);
     });
-    await deliverOutbound(snap, reply.answer);
+    if (!applied) return;
+    await deliverIfOpen(snap, reply.answer);
     return;
   }
   const fallback = process.env.CS_BOT_FALLBACK || "机器人暂时无法回复，已转人工，请稍候。";
-  await updateStore((store) => {
-    const conv = store.conversations[convId];
-    if (!conv) return;
+  const applied = await commitIfBot(convId, (conv) => {
     conv.status = "waiting";
     addMessage(conv, "system", fallback, { error: reply.error || "empty answer" });
   });
-  await deliverOutbound(snap, fallback);
+  if (!applied) return;
+  await deliverIfOpen(snap, fallback);
 }
 
 async function deliverOutbound(conv, text) {
@@ -486,45 +508,59 @@ async function handleYcloud(req, res) {
     json(res, 400, { error: "invalid json" });
     return;
   }
-  const duplicate = await updateStore((store) => {
-    if (event.id && store.events[event.id]) return true;
-    if (event.id) store.events[event.id] = Date.now();
-    return false;
-  });
-  if (duplicate) {
+  if (event.id && loadStore().events[event.id]) {
     json(res, 200, { ok: true, duplicate: true });
     return;
   }
+  if (event.id && pendingYcloudEvents.has(event.id)) {
+    json(res, 503, { error: "event already processing" });
+    return;
+  }
+  if (event.id) pendingYcloudEvents.add(event.id);
 
-  if (event.type === "whatsapp.inbound_message.received") {
-    const msg = event.whatsappInboundMessage || {};
-    const peer = e164(msg.from || "");
-    if (peer) {
-      const id = convId("whatsapp", peer);
-      await withConversation(id, async () => {
-        let text = "";
-        if (msg.type === "text") text = msg.text?.body || "";
-        else if (msg.type === "button") text = msg.button?.text || "[button]";
-        else if (msg.type === "interactive") {
-          text = msg.interactive?.button_reply?.title || msg.interactive?.list_reply?.title || "[interactive]";
-        } else text = `[${msg.type || "message"}]`;
-        await updateStore((store) => {
-          const conv = getConv(store, "whatsapp", peer, { name: msg.customerProfile?.name || peer });
-          conv.lastInboundAt = Date.now();
-          addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type });
-        });
-        try {
-          await deliverAgentOrBot(id, text);
-        } catch (err) {
-          await updateStore((store) => {
-            const conv = store.conversations[id];
-            if (conv) addMessage(conv, "system", `发送失败: ${err.message}`);
+  try {
+    if (event.type === "whatsapp.inbound_message.received") {
+      const msg = event.whatsappInboundMessage || {};
+      const peer = e164(msg.from || "");
+      if (peer) {
+        const id = convId("whatsapp", peer);
+        await withConversation(id, async () => {
+          let text = "";
+          if (msg.type === "text") text = msg.text?.body || "";
+          else if (msg.type === "button") text = msg.button?.text || "[button]";
+          else if (msg.type === "interactive") {
+            text = msg.interactive?.button_reply?.title || msg.interactive?.list_reply?.title || "[interactive]";
+          } else text = `[${msg.type || "message"}]`;
+          const stored = await updateStore((store) => {
+            const conv = getConv(store, "whatsapp", peer, { name: msg.customerProfile?.name || peer });
+            if (msg.wamid && conv.messages.some((item) => item.meta && item.meta.wamid === msg.wamid)) {
+              return false;
+            }
+            conv.lastInboundAt = Date.now();
+            addMessage(conv, "customer", text, { wamid: msg.wamid, type: msg.type });
+            return true;
           });
-        }
+          if (!stored) return;
+          try {
+            await deliverAgentOrBot(id, text);
+          } catch (err) {
+            await updateStore((store) => {
+              const conv = store.conversations[id];
+              if (conv) addMessage(conv, "system", `发送失败: ${err.message}`);
+            });
+          }
+        });
+      }
+    }
+    if (event.id) {
+      await updateStore((store) => {
+        store.events[event.id] = Date.now();
       });
     }
+    json(res, 200, { ok: true });
+  } finally {
+    if (event.id) pendingYcloudEvents.delete(event.id);
   }
-  json(res, 200, { ok: true });
 }
 
 async function handleEmailInbound(req, res) {
@@ -655,9 +691,7 @@ const server = http.createServer(async (req, res) => {
           });
         } else if (started.status === "bot") {
           const reply = await chatwikiReply(openIdFor("livechat", peer), text);
-          await updateStore((store) => {
-            const conv = store.conversations[id];
-            if (!conv) return;
+          await commitIfBot(id, (conv) => {
             if (reply.switched || !reply.ok || !reply.answer) {
               conv.status = "waiting";
               addMessage(conv, "system", reply.answer || process.env.CS_BOT_FALLBACK || "机器人暂时无法回复，已转人工，请稍候。");
@@ -721,7 +755,7 @@ const server = http.createServer(async (req, res) => {
           const saved = await updateStore((store) => {
             const conv = store.conversations[body.id];
             if (!conv) return null;
-            conv.status = "manual";
+            if (conv.status !== "closed") conv.status = "manual";
             addMessage(conv, "agent", text);
             return conv;
           });
@@ -736,16 +770,15 @@ const server = http.createServer(async (req, res) => {
           json(res, 400, { error: "invalid status" });
           return;
         }
-        await updateStore((store) => {
+        const ok = await updateStore((store) => {
           const current = store.conversations[body.id];
           if (!current) return false;
           current.status = body.status;
           current.updatedAt = nowIso();
           return true;
-        }).then((ok) => {
-          if (!ok) json(res, 404, { error: "not found" });
-          else json(res, 200, { ok: true });
         });
+        if (!ok) json(res, 404, { error: "not found" });
+        else json(res, 200, { ok: true });
         return;
       }
       if (req.method === "POST" && url.pathname === "/cs/api/outbound") {
